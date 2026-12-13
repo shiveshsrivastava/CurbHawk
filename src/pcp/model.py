@@ -62,8 +62,8 @@ class TrajPredictor(nn.Module):
         if obs_speed_norm is not None:
             x = torch.cat([x, obs_speed_norm], dim=-1)
         h = self.enc(self.in_proj(x) + self.pos[:, : x.shape[1]])
-        delta = self.head(self.pool(h)).view(x.shape[0], self.pred_len, 4)
-        return obs_boxes_norm[:, -1:, :] + delta
+        step_delta = self.head(self.pool(h)).view(x.shape[0], self.pred_len, 4) * 0.05
+        return obs_boxes_norm[:, -1:, :] + torch.cumsum(step_delta, dim=1)
 
 
 class SequenceAttentionModule(nn.Module):

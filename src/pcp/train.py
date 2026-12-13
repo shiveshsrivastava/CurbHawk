@@ -186,7 +186,6 @@ def train_model(
     bce = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(neg_cnt / pos_cnt, device=device))
     smooth_l1 = nn.SmoothL1Loss(reduction="none")
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=lr * 0.05)
     scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda"))
 
     best_auc, best_state, bad = -1.0, None, 0
@@ -209,14 +208,15 @@ def train_model(
                 loss_cls = bce(logit, y)
                 if fut_m.any():
                     loss_traj = smooth_l1(pred_b, fut_b)[fut_m].mean()
-                    loss = loss_cls + traj_weight * loss_traj
+                    # Penalize frame-to-frame acceleration to keep predicted paths smooth
+                    vel_p = pred_b[:, 1:] - pred_b[:, :-1]
+                    loss_smooth = (vel_p[:, 1:] - vel_p[:, :-1]).abs().mean()
+                    loss = loss_cls + traj_weight * loss_traj + 2.0 * loss_smooth
                 else:
                     loss = loss_cls
             scaler.scale(loss).backward()
             scaler.step(opt)
             scaler.update()
-
-        sched.step()
 
         va_p, va_ade = predict_loader(model, ld_va, device, use_visual)
         va_auc = roc_auc_score(splits["val"].label, va_p) if len(np.unique(splits["val"].label)) == 2 else 0.0

@@ -38,7 +38,7 @@ Large raw assets are symlinked from the original project (no disk duplication, a
    - `normalize_boxes()` (resolution-independent `[0, 1]` coordinates) and `boxes_to_motion(..., rich=True)` (8-D base `[cx, cy, w, h, dcx, dcy, dw, dh]` plus 6 scale-invariant/smoothed channels: `w/h`, `dcx/h`, `dcy/h`, `dh/h`, and 4-frame smoothed `Δcx/h`, `Δcy/h`; preserves `rich=False` compatibility).
 
 3. **`src/pcp/model.py` (TrajFusionNet-inspired)**
-   - **`TrajPredictor`**: Lightweight 1-layer Transformer encoder + MLP head that predicts `pred_len=30` future box offsets from `obs_len=16` observed boxes (+ optional speed).
+   - **`TrajPredictor`**: Lightweight 1-layer Transformer encoder + MLP head that predicts `pred_len=30` cumulative per-step future box offsets (`cumsum(step_delta * 0.05)`) from `obs_len=16` observed boxes (+ optional speed).
    - **`SequenceAttentionModule` (SAM)**: 2-layer Transformer encoder over `[observed + predicted]` trajectory sequence with positional & observed/predicted segment embeddings + attention pooling.
    - **`VisualAttentionModule` (VAM, enabled via `--visual`)**: Compact Visual Attention Network (`LKABlock` with `GroupNorm` + `Dropout2d`) over `64x64` GPU-cropped local pedestrian+curb ROIs (`crop_ped_context`) overlaid with observed (green) and predicted (red) boxes, fused via a zero-initialized residual gate (`z_sam + tanh(vis_gate) * z_vam`).
    - **`TrajFusionNet`**: Fuses SAM (and gated VAM when enabled) into a crossing logit + predicted future boxes.
@@ -66,11 +66,11 @@ Large raw assets are symlinked from the original project (no disk duplication, a
     - `test_pie`: `AUC = 0.934`, `F1 = 0.785`, `P = 0.750`, `R = 0.823`, `ADE = 48.9 px`
     - `test_jaad`: `AUC = 0.820`, `F1 = 0.361`, `P = 0.254`, `R = 0.624`, `ADE = 47.1 px`
     - `test_jaad_beh`: `AUC = 0.690`, `F1 = 0.611`, `P = 0.599`, `R = 0.624`, `ADE = 51.9 px`
-  - **Horizon SAM-only (`trajfusion_pie_jaad_horizon`, upgraded 14-D + hflip + cosine LR, 79.5s):**
-    - `val_auc = 0.921`, `thr = 0.40`, `thr_f05 = 0.64`, `val_ade = 82.0 px`
-    - `test_pie`: `AUC = 0.884`, `F1 = 0.778`, `P = 0.784`, `R = 0.771`, `Acc = 0.801`, `ADE = 76.0 px`
-    - `test_jaad`: `AUC = 0.925`, `F1 = 0.844`, `P = 0.788`, `R = 0.908`, `Acc = 0.834`, `ADE = 95.3 px`
-    - `test_jaad_beh`: `AUC = 0.816`, `F1 = 0.904`, `P = 0.901`, `R = 0.908`, `Acc = 0.835`, `ADE = 99.1 px`
+  - **Horizon SAM-only (`trajfusion_pie_jaad_horizon`, upgraded 14-D + cumsum smooth trajectories + hflip, 54.4s):**
+    - `val_auc = 0.918`, `thr = 0.18`, `thr_f05 = 0.48`, `val_ade = 39.7 px`
+    - `test_pie`: `AUC = 0.888`, `F1 = 0.783`, `P = 0.758`, `R = 0.810`, `Acc = 0.797`, `ADE = 37.6 px`
+    - `test_jaad`: `AUC = 0.923`, `F1 = 0.831`, `P = 0.744`, `R = 0.941`, `Acc = 0.812`, `ADE = 42.9 px`
+    - `test_jaad_beh`: `AUC = 0.812`, `F1 = 0.912`, `P = 0.884`, `R = 0.941`, `Acc = 0.844`, `ADE = 42.6 px`
   - **Horizon SAM+VAM (`trajfusion_pie_jaad_horizon_vis`, 64x64 local-crop + gated residual, 425.4s):**
     - `val_auc = 0.908`, `thr = 0.34`, `thr_f05 = 0.64`, `val_ade = 100.5 px`
     - `test_pie`: `AUC = 0.872`, `F1 = 0.769`, `P = 0.756`, `R = 0.783`, `ADE = 98.6 px`
@@ -79,16 +79,15 @@ Large raw assets are symlinked from the original project (no disk duplication, a
   - **PIE-only Horizon (`--datasets pie`, pre-14D): no speed vs `--speed` (OBD):**
     - Without speed (`trajfusion_pie_horizon`): `test_pie AUC = 0.891`, `F1 = 0.786` (`test_jaad AUC = 0.869`)
     - With OBD speed (`trajfusion_pie_horizon_spd`): `test_pie AUC = 0.904`, `F1 = 0.800` (`test_jaad AUC = 0.857`)
-- **Video Inference (`pcp.infer` with `trajfusion_pie_jaad_horizon.pt --ema 0.35 --thr 0.64`):**
-  - External NYC sidewalk (`nyc_downtown_1080p.webm`, 30s): **`10.6%`** flagged (down from `26.4%` baseline v2 and `50.1% / 70.7%` in v1)
-  - PIE held-out (`set03/video_0015.mp4`, 30s): **`24.6%`** flagged (down from `80.1%` at `thr=0.32`)
-  - JAAD straight (`jaad/video_0251.mp4`, 7s): **`14.1%`** flagged (down from `40.1%`)
-  - JAAD ego-turning (`jaad/video_0223.mp4`, 14s): **`27.3%`** flagged (down from `94.5%`)
+- **Video Inference (`pcp.infer` with `trajfusion_pie_jaad_horizon.pt --ema 0.35 --f05`):**
+  - External NYC sidewalk (`nyc_downtown_1080p.webm`, 30s): **`10.7%`** flagged (down from `26.4%` baseline v2 and `50.1% / 70.7%` in v1)
+  - PIE held-out (`set03/video_0015.mp4`, 30s): **`30.0%`** flagged (down from `80.1%` at `thr=0.32`)
+  - JAAD straight (`jaad/video_0251.mp4`, 7s): **`14.7%`** flagged (down from `40.1%`)
+  - JAAD ego-turning (`jaad/video_0223.mp4`, 14s): **`26.6%`** flagged (down from `94.5%`)
 
 ---
 
-## 4. Known Tradeoffs & Next Directions
+## 4. Remaining Directions
 
-1. **Restore smooth predicted trajectories (`ADE` `76–99px` → `~35px`):** `14-D` + `CosineAnnealingLR` improved crossing AUC (`0.925` JAAD / `0.816` JAAD_beh) while doubling `ADE`; test constant `lr=1e-3` or cumulative offset prediction (`cumsum`) in `TrajPredictor`.
-2. **Higher-res / pretrained VAM:** `crop_ped_context` currently crops from `180x320` JPEGs where distant pedestrians are only ~7px tall; cropping at higher resolution or using frozen pretrained features (e.g., `MobileNetV3`/`ResNet18`) could make VAM beat SAM-only.
-3. **Training-time camera-flow compensation:** Computing background optical flow `(bg_dx, bg_dy)` during preprocessing and training `SAM` on `(dcx - bg_dx)` would address ego-turn false positives at the source (inference-only flow subtraction mismatched training distribution).
+1. **Higher-res / pretrained VAM:** `crop_ped_context` currently crops from `180x320` JPEGs where distant pedestrians are only ~7px tall; cropping at higher resolution or using frozen pretrained features (e.g., `MobileNetV3`/`ResNet18`) could make VAM beat SAM-only.
+2. **Training-time camera-flow compensation:** Computing background optical flow `(bg_dx, bg_dy)` during preprocessing and training `SAM` on `(dcx - bg_dx)` would address ego-turn false positives at the source (inference-only flow subtraction mismatched training distribution).
