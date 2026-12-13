@@ -11,6 +11,7 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -34,6 +35,7 @@ class WindowDataset(Dataset):
         speed_mean: float = 0.0,
         speed_std: float = 1.0,
         frame_cache: Path | None = None,
+        feat_file: Path | None = None,
     ):
         self.obs_boxes = normalize_boxes(torch.from_numpy(batch.obs_boxes))
         self.fut_boxes = normalize_boxes(torch.from_numpy(batch.fut_boxes))
@@ -48,6 +50,10 @@ class WindowDataset(Dataset):
         self.frame_cache = frame_cache
         self.vkeys = batch.video_key
         self.end_frames = batch.end_frame
+        self.vis_feats = (
+            np.memmap(feat_file, dtype=np.float16, mode="r", shape=(len(batch), 256, 6, 6))
+            if feat_file is not None and len(batch) > 0 else None
+        )
 
     def __len__(self) -> int:
         return len(self.label)
@@ -57,6 +63,8 @@ class WindowDataset(Dataset):
             self.obs_boxes[idx], self.fut_boxes[idx], self.fut_mask[idx],
             self.obs_speed[idx], self.obs_flow[idx], self.obs_nbr[idx], self.label[idx],
         )
+        if self.vis_feats is not None:
+            return (*item, torch.from_numpy(np.array(self.vis_feats[idx])))
         if self.frame_cache is None:
             return item
         p = self.frame_cache / self.vkeys[idx] / f"{int(self.end_frames[idx]):06d}.jpg"
@@ -67,6 +75,58 @@ class WindowDataset(Dataset):
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             img = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1)))
         return (*item, img)
+
+
+def _split_feat_path(feat_cache: Path, name: str, sb: SampleBatch) -> Path:
+    h = hashlib.sha1(f"{name}:{len(sb)}:{sb.end_frame[:8].tobytes()}:{sb.obs_boxes[:4].tobytes()}".encode()).hexdigest()[:10]
+    return feat_cache / f"{name}_{len(sb)}_{h}_rn18.f16"
+
+
+@torch.no_grad()
+def ensure_vis_feat_cache(
+    splits: dict[str, SampleBatch],
+    frame_cache: Path,
+    feat_cache: Path = Path("data/feat_cache"),
+    device: str = "cuda",
+) -> dict[str, Path]:
+    """Precompute frozen ResNet18 (256, 6, 6) fp16 ROI features once per split into memmap files."""
+    feat_cache.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, Path] = {}
+    todo: list[tuple[str, SampleBatch, Path]] = []
+    for name, sb in splits.items():
+        if len(sb) == 0:
+            continue
+        p = _split_feat_path(feat_cache, name, sb)
+        paths[name] = p
+        expected = len(sb) * 256 * 6 * 6 * 2
+        if not p.exists() or p.stat().st_size != expected:
+            todo.append((name, sb, p))
+    if not todo:
+        return paths
+
+    tmp_net = TrajFusionNet(use_visual=True, pretrained_vis=True).to(device).eval()
+    for name, sb, out_p in todo:
+        ds = WindowDataset(sb, frame_cache=frame_cache)
+        ld = DataLoader(ds, batch_size=256, shuffle=False, num_workers=2)
+        tmp_p = out_p.with_suffix(".tmp")
+        mm = np.memmap(tmp_p, dtype=np.float16, mode="w+", shape=(len(sb), 256, 6, 6))
+        pos = 0
+        for batch in ld:
+            obs_b = batch[0].to(device, non_blocking=True)
+            imgs = batch[7].to(device, non_blocking=True).float() / 255.0
+            with torch.amp.autocast("cuda", enabled=(device == "cuda")):
+                feats = tmp_net.vam.extract_backbone_feats(imgs, obs_b).half()
+            n = feats.shape[0]
+            mm[pos : pos + n] = feats.cpu().numpy()
+            pos += n
+        mm.flush()
+        del mm
+        tmp_p.rename(out_p)
+        print(f"cached visual features {name}: {out_p} ({len(sb)} samples)", flush=True)
+    del tmp_net
+    if device == "cuda":
+        torch.cuda.empty_cache()
+    return paths
 
 
 def concat_batches(batches: list[SampleBatch]) -> SampleBatch:
@@ -178,6 +238,7 @@ def predict_loader(
     device: str,
     use_visual: bool,
     skip_vam: bool = False,
+    uses_feat_cache: bool = False,
 ) -> tuple[np.ndarray, float]:
     model.eval()
     logits, sq_err, n_pts = [], 0.0, 0
@@ -186,11 +247,16 @@ def predict_loader(
         obs_b, obs_s = obs_b.to(device), obs_s.to(device)
         obs_fl = obs_fl.to(device) if model.use_context else None
         obs_nb = obs_nb.to(device) if model.use_context else None
-        imgs = batch[7].to(device, non_blocking=True).float() / 255.0 if (use_visual and not skip_vam) else None
+        imgs, vis_feats = None, None
+        if use_visual and not skip_vam:
+            if uses_feat_cache:
+                vis_feats = batch[7].to(device, non_blocking=True).float()
+            else:
+                imgs = batch[7].to(device, non_blocking=True).float() / 255.0
         with torch.amp.autocast("cuda", enabled=(device == "cuda")):
             logit, pred_b = model(
                 obs_b, obs_s if model.use_speed else None, imgs,
-                skip_vam=skip_vam, obs_flow=obs_fl, obs_nbr=obs_nb,
+                skip_vam=skip_vam, obs_flow=obs_fl, obs_nbr=obs_nb, vis_feats=vis_feats,
             )
         logits.append(logit.float().cpu().numpy())
         if fut_m.any():
@@ -223,6 +289,7 @@ def train_model(
     fbeta: float = 1.0,
     rich_motion: bool = True,
     use_context: bool = True,
+    feat_cache: dict[str, Path] | None = None,
 ):
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(seed)
@@ -232,9 +299,18 @@ def train_model(
     sp_mean = float(tr.obs_speed.mean()) if use_speed else 0.0
     sp_std = float(tr.obs_speed.std() + 1e-6) if use_speed else 1.0
 
-    eval_bs = bs if use_visual else bs * 2
-    ds_tr = WindowDataset(tr, sp_mean, sp_std, frame_cache if use_visual else None)
-    ds_va = WindowDataset(splits["val"], sp_mean, sp_std, frame_cache if use_visual else None)
+    uses_feat_cache = bool(use_visual and feat_cache is not None)
+    eval_bs = bs * 2 if (not use_visual or uses_feat_cache) else bs
+    ds_tr = WindowDataset(
+        tr, sp_mean, sp_std,
+        frame_cache if (use_visual and not uses_feat_cache) else None,
+        feat_file=feat_cache.get("train") if uses_feat_cache else None,
+    )
+    ds_va = WindowDataset(
+        splits["val"], sp_mean, sp_std,
+        frame_cache if (use_visual and not uses_feat_cache) else None,
+        feat_file=feat_cache.get("val") if uses_feat_cache else None,
+    )
     # num_workers=0 avoids spawning multi-hundred-MB forkserver workers per epoch on low-RAM hosts
     ld_tr = DataLoader(ds_tr, batch_size=bs, shuffle=True, num_workers=0)
     ld_va = DataLoader(ds_va, batch_size=eval_bs, shuffle=False, num_workers=0)
@@ -259,8 +335,8 @@ def train_model(
         opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda"))
 
-    warmup_ep = 5 if (use_visual and epochs > 8) else 0
-    eff_patience = max(patience, 8) if use_visual else patience
+    warmup_ep = 8 if (use_visual and epochs > 10) else 0
+    eff_patience = max(patience, 10) if use_visual else patience
     best_auc, best_state, bad = -1.0, None, 0
     for ep in range(1, epochs + 1):
         skip_vam = ep <= warmup_ep
@@ -274,17 +350,30 @@ def train_model(
             obs_fl = obs_fl.to(device, non_blocking=True) if use_context else None
             obs_nb = obs_nb.to(device, non_blocking=True) if use_context else None
             y = y.to(device, non_blocking=True)
-            imgs = batch[7].to(device, non_blocking=True).float() / 255.0 if (use_visual and not skip_vam) else None
+            imgs, vis_feats = None, None
+            if use_visual and not skip_vam:
+                if uses_feat_cache:
+                    vis_feats = batch[7].to(device, non_blocking=True).float()
+                else:
+                    imgs = batch[7].to(device, non_blocking=True).float() / 255.0
             if hflip:
-                obs_b, fut_b, imgs, obs_fl, obs_nb = _random_hflip(obs_b, fut_b, imgs, obs_fl, obs_nb)
+                obs_b, fut_b, vis_tgt, obs_fl, obs_nb = _random_hflip(
+                    obs_b, fut_b, vis_feats if uses_feat_cache else imgs, obs_fl, obs_nb,
+                )
+                if uses_feat_cache:
+                    vis_feats = vis_tgt
+                else:
+                    imgs = vis_tgt
             if imgs is not None:
                 imgs = _jitter_images(imgs)
+            elif vis_feats is not None:
+                vis_feats = vis_feats * (1.0 + 0.05 * torch.randn_like(vis_feats))
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=(device == "cuda")):
                 logit, pred_b = model(
                     obs_b, obs_s if use_speed else None, imgs,
-                    skip_vam=skip_vam, obs_flow=obs_fl, obs_nbr=obs_nb,
+                    skip_vam=skip_vam, obs_flow=obs_fl, obs_nbr=obs_nb, vis_feats=vis_feats,
                 )
                 loss_cls = bce(logit, y)
                 if fut_m.any():
@@ -299,7 +388,7 @@ def train_model(
             scaler.step(opt)
             scaler.update()
 
-        va_logits, va_ade = predict_loader(model, ld_va, device, use_visual, skip_vam=skip_vam)
+        va_logits, va_ade = predict_loader(model, ld_va, device, use_visual, skip_vam=skip_vam, uses_feat_cache=uses_feat_cache)
         va_auc = roc_auc_score(splits["val"].label, va_logits) if len(np.unique(splits["val"].label)) == 2 else 0.0
         if ep == 1 or ep % 5 == 0 or ep == warmup_ep + 1:
             g_str = f" gate={float(torch.tanh(model.vis_gate.detach())):.3f}" if (use_visual and not skip_vam) else ""
@@ -317,7 +406,7 @@ def train_model(
 
     if best_state is not None:
         model.load_state_dict(best_state)
-    va_logits, va_ade = predict_loader(model, ld_va, device, use_visual)
+    va_logits, va_ade = predict_loader(model, ld_va, device, use_visual, uses_feat_cache=uses_feat_cache)
     cal_temp, cal_bias = _calibrate_logits(va_logits, splits["val"].label)
     va_p = 1.0 / (1.0 + np.exp(-(va_logits / cal_temp + cal_bias)))
     thr = tune_threshold(splits["val"].label, va_p, beta=fbeta)
@@ -331,9 +420,15 @@ def train_model(
     for name, sb in splits.items():
         if name in ("train", "val") or len(sb) == 0:
             continue
-        ld = DataLoader(WindowDataset(sb, sp_mean, sp_std, frame_cache if use_visual else None),
-                        batch_size=eval_bs, shuffle=False, num_workers=0)
-        raw_l, ade = predict_loader(model, ld, device, use_visual)
+        ld = DataLoader(
+            WindowDataset(
+                sb, sp_mean, sp_std,
+                frame_cache if (use_visual and not uses_feat_cache) else None,
+                feat_file=feat_cache.get(name) if uses_feat_cache else None,
+            ),
+            batch_size=eval_bs, shuffle=False, num_workers=0,
+        )
+        raw_l, ade = predict_loader(model, ld, device, use_visual, uses_feat_cache=uses_feat_cache)
         p = 1.0 / (1.0 + np.exp(-(raw_l / cal_temp + cal_bias)))
         m = eval_metrics(sb.label, p, thr)
         m["ade_px"] = float(ade)
@@ -411,11 +506,13 @@ def main():
     splits = build_dataset_splits(tuple(args.datasets), args.sampling, use_context=use_context)
     print({k: (len(v), int(v.label.sum())) for k, v in splits.items()}, f"[{time.time() - t0:.1f}s]")
 
-    frame_cache = None
+    frame_cache, feat_cache = None, None
     if args.visual:
         t1 = time.time()
         frame_cache = ensure_frame_cache(list(splits.values()))
-        print(f"frame cache ready at {frame_cache} [{time.time() - t1:.1f}s]")
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        feat_cache = ensure_vis_feat_cache(splits, frame_cache, device=dev)
+        print(f"frame & visual feature cache ready [{time.time() - t1:.1f}s]")
 
     ckpt, info, eval_res = train_model(
         splits,
@@ -430,6 +527,7 @@ def main():
         fbeta=args.fbeta,
         rich_motion=not args.basic_motion,
         use_context=use_context,
+        feat_cache=feat_cache,
     )
     print(f"trained in {time.time() - t0:.1f}s | val_auc={info['val_auc']:.3f} thr={info['thr']:.2f} ade={info['val_ade_px']:.1f}px")
     for k, m in eval_res.items():

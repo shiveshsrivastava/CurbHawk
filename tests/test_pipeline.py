@@ -78,6 +78,13 @@ def test_trajfusion_sam_and_vam_shapes_and_grads():
     assert logit_v.shape == (4,) and pred_bv.shape == (4, 30, 4)
     (logit_v.sum() + pred_bv.sum()).backward()
     assert m_vis.vis_gate.grad is not None
+    # Verify fast precomputed vis_feats path matches image path identically in eval()
+    m_vis.eval()
+    with torch.no_grad():
+        vf = m_vis.vam.extract_backbone_feats(imgs, obs)
+        logit_e1, pred_e1 = m_vis(obs, imgs=imgs, obs_flow=fl, obs_nbr=nb)
+        logit_e2, pred_e2 = m_vis(obs, vis_feats=vf, obs_flow=fl, obs_nbr=nb)
+    assert torch.allclose(logit_e1, logit_e2, atol=1e-5) and torch.allclose(pred_e1, pred_e2, atol=1e-5)
 
 
 def test_motion_features_shape():

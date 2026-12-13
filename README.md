@@ -22,7 +22,7 @@ PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --samplin
 # Live-video horizon SAM model (~94s train, 0.919 val AUC, 0.906 test_pie AUC)
 PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --sampling horizon
 
-# Live-video horizon model with frozen ResNet18 VAM (0.926 val AUC, 0.931 test_jaad AUC, 0.915 JAAD_beh F1)
+# Live-video horizon model with frozen ResNet18 VAM (~1.6m warm train via feat_cache; 0.925 val AUC, 0.904 test_pie, 0.928 test_jaad)
 PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --sampling horizon --visual
 
 # PIE-only with real OBD speed

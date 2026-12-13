@@ -42,12 +42,13 @@ Large raw assets are symlinked from the original project (no disk duplication, a
    - **`TrajPredictor`**: Lightweight 1-layer Transformer encoder + MLP head that predicts `pred_len=30` cumulative per-step future box offsets (`cumsum(step_delta * 0.05)`) from `obs_len=16` observed boxes (+ optional speed).
    - **`SequenceAttentionModule` (SAM)**: 2-layer Transformer encoder over `[observed + predicted]` trajectory sequence with positional & observed/predicted segment embeddings + attention pooling.
    - **`VisualAttentionModule` (VAM, enabled via `--visual`)**: Frozen ImageNet `ResNet18` (`conv1..layer3`, always `.eval()`) over `96x96` GPU-cropped local pedestrian+curb ROIs (`crop_ped_context`) concatenated with `6x6` spatial coverage maps (`traj_heatmaps`) of observed and predicted boxes, fused via `LKABlock` + `AttnPool` and added via a zero-initialized residual gate (`z_sam + tanh(vis_gate) * z_vam`).
-   - **`TrajFusionNet`**: Fuses SAM (and gated VAM when enabled) into a crossing logit + predicted future boxes.
+   - **`TrajFusionNet`**: Fuses SAM (and gated VAM when enabled, passing `pred_boxes_norm.detach()` so visual classification doesn't perturb trajectory regression) into a crossing logit + predicted future boxes; `VisualAttentionModule` supports both raw `imgs` (`infer.py`) and precomputed `vis_feats` (`train.py`).
 
 4. **`src/pcp/train.py`**
-   - Unified AMP-accelerated training & evaluation loop (`BCEWithLogitsLoss` + `5.0 * SmoothL1` trajectory loss + `2.0` acceleration smoothness regularization, random horizontal flip `_random_hflip` including signed flow/neighbor channels, GPU photometric jitter `_jitter_images` for `--visual`, `num_workers=0` and `uint8` image batches to stay low-RAM on 14 GiB hosts).
+   - Unified AMP-accelerated training & evaluation loop (`BCEWithLogitsLoss` + `5.0 * SmoothL1` trajectory loss + `2.0` acceleration smoothness regularization, random horizontal flip `_random_hflip` including signed flow/neighbor channels, feature jitter for `--visual`, `num_workers=0` to stay low-RAM on 14 GiB hosts).
+   - `ensure_vis_feat_cache()` precomputes frozen `ResNet18` `(256, 6, 6)` `fp16` ROI features once per split into `data/feat_cache/*.f16` memmap files, cutting `--visual` training from `656.7s` (~11 min) to `172.0s` cold / `~99s` warm.
    - Fits bounded logit temperature scaling (`_calibrate_logits` -> `cal_temp`, `cal_bias`) on `val` before tuning `thr` (`--fbeta`, default `1.0`) and `thr_f05`.
-   - For `--visual`, trains with a 5-epoch SAM-only warmup (`skip_vam=True`) and separate VAM regularization (`lr * 0.3`, `weight_decay=1e-2`, `Dropout(0.4)`).
+   - For `--visual`, trains with an 8-epoch SAM-only warmup (`skip_vam=True`) and separate VAM regularization (`lr * 0.3`, `weight_decay=1e-2`, `Dropout(0.4)`).
    - Blocks `--speed` when `jaad` is included so real/fake speeds are never mixed, and saves self-contained checkpoints (`state_dict`, `cfg`, `speed_mean`, `speed_std`, `thr`, `thr_f05`, `cal_temp`, `cal_bias`).
 
 5. **`src/pcp/infer.py`**
@@ -61,7 +62,7 @@ Large raw assets are symlinked from the original project (no disk duplication, a
 ## 3. Current Verification Status
 
 - **Unit & smoke tests (`tests/test_pipeline.py`):** 11/11 passing (`PYTHONPATH=src .venv-track/bin/python tests/test_pipeline.py`).
-- **Caches:** `data/frame_cache/` (`end_frame` JPEGs) and `data/cache/bg_flow_v2.pkl` (370 clips upper-frame optical flow) built and reused automatically.
+- **Caches:** `data/frame_cache/` (`end_frame` JPEGs), `data/feat_cache/` (memmapped `fp16` `ResNet18` `(256, 6, 6)` ROI features), and `data/cache/bg_flow_v2.pkl` (370 clips upper-frame optical flow) built and reused automatically.
 - **Trained Checkpoints & Benchmarks (`results/*.json`):**
   - **TTE SAM-only (`trajfusion_pie_jaad_tte`, 8-D baseline):**
     - `val_auc = 0.859`, `thr = 0.34`, `val_ade = 45.3 px`
@@ -73,23 +74,21 @@ Large raw assets are symlinked from the original project (no disk duplication, a
     - `test_pie`: `AUC = 0.906`, `F1 = 0.794`, `P = 0.826`, `R = 0.765`, `Acc = 0.821`, `ADE = 35.4 px`
     - `test_jaad`: `AUC = 0.922`, `F1 = 0.830`, `P = 0.764`, `R = 0.910`, `Acc = 0.817`, `ADE = 42.4 px`
     - `test_jaad_beh`: `AUC = 0.829`, `F1 = 0.905`, `P = 0.900`, `R = 0.910`, `Acc = 0.836`, `ADE = 44.9 px`
-  - **Horizon SAM+VAM (`trajfusion_pie_jaad_horizon_vis`, frozen ResNet18 + 6x6 traj coverage + ego flow + neighbor context + calibration, 656.7s):**
-    - `val_auc = 0.926`, `thr = 0.36`, `thr_f05 = 0.66`, `val_ade = 49.7 px`
-    - `test_pie`: `AUC = 0.897`, `F1 = 0.792`, `P = 0.786`, `R = 0.798`, `Acc = 0.811`, `ADE = 43.9 px`
-    - `test_jaad`: `AUC = 0.931`, `F1 = 0.844`, `P = 0.774`, `R = 0.928`, `Acc = 0.831`, `ADE = 58.8 px`
-    - `test_jaad_beh`: `AUC = 0.827`, `F1 = 0.915`, `P = 0.902`, `R = 0.928`, `Acc = 0.851`, `ADE = 73.9 px`
+  - **Horizon SAM+VAM (`trajfusion_pie_jaad_horizon_vis`, memmapped ResNet18 + 6x6 traj coverage + 8-ep SAM warmup + ego flow + neighbor context + calibration, 172.0s cold / ~99s warm):**
+    - `val_auc = 0.925`, `thr = 0.52`, `thr_f05 = 0.68`, `val_ade = 40.0 px`
+    - `test_pie`: `AUC = 0.904`, `F1 = 0.784`, `P = 0.840`, `R = 0.734`, `Acc = 0.817`, `ADE = 35.1 px`
+    - `test_jaad`: `AUC = 0.928`, `F1 = 0.847`, `P = 0.818`, `R = 0.878`, `Acc = 0.844`, `ADE = 45.1 px`
+    - `test_jaad_beh`: `AUC = 0.824`, `F1 = 0.895`, `P = 0.913`, `R = 0.878`, `Acc = 0.823`, `ADE = 49.7 px`
   - **PIE-only Horizon (`--datasets pie`, pre-14D): no speed vs `--speed` (OBD):**
     - Without speed (`trajfusion_pie_horizon`): `test_pie AUC = 0.891`, `F1 = 0.786` (`test_jaad AUC = 0.869`)
     - With OBD speed (`trajfusion_pie_horizon_spd`): `test_pie AUC = 0.904`, `F1 = 0.800` (`test_jaad AUC = 0.857`)
-- **Video Inference (`pcp.infer` with calibrated context VAM `--ema 0.35 --f05`, `thr=0.66`):**
-  - JAAD straight (`jaad/video_0251.mp4`, 7s): **`22.4%`** flagged (down from `40.1%`, sidewalk `id113` `0.15`, both crossers `0.87–0.98`)
-  - JAAD ego-turning (`jaad/video_0223.mp4`, 14s): **`17.0%`** flagged (vs. `34.0%` context SAM and `94.5%` baseline)
-  - External NYC sidewalk (`nyc_downtown_1080p.webm`, 30s): **`20.7%`** flagged (down from `50.1% / 70.7%` in v1)
-  - PIE held-out (`set03/video_0015.mp4`, 30s): **`55.0%`** flagged (crosswalk pedestrians)
+- **Video Inference (`pcp.infer` with calibrated fast VAM `--ema 0.35 --f05`, `thr=0.68`):**
+  - JAAD straight (`jaad/video_0251.mp4`, 7s): **`22.2%`** flagged (`id74 0.81`, `id101 0.97`, sidewalk `0.05–0.21`)
+  - JAAD ego-turning (`jaad/video_0223.mp4`, 14s): **`13.8%`** flagged (vs. `34.0%` context SAM and `94.5%` baseline)
+  - External NYC sidewalk (`nyc_downtown_1080p.webm`, 30s): **`21.9%`** flagged (down from `50.1% / 70.7%` in v1)
 
 ---
 
 ## 4. Remaining Directions
 
 1. **Streaming & inference speed (`infer.py`):** Combine tracking, `use_visual` extraction, and rendering into a single video pass and switch `_smooth_boxes` to causal smoothing for strict zero-lookahead live streaming.
-2. **Faster `--visual` training:** Cache `(256, 12, 20)` fp16 `ResNet18` feature maps per unique `end_frame` so visual training runs in ~1 min instead of ~11 min.

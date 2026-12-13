@@ -160,14 +160,10 @@ class LKABlock(nn.Module):
         return x + self.proj2(u * attn)
 
 
-def crop_ped_context(
-    imgs: torch.Tensor,
+def ped_roi_coords(
     obs_boxes_norm: torch.Tensor,
-    pred_boxes_norm: torch.Tensor,
-    crop_hw: tuple[int, int] = (64, 64),
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Crop a padded local pedestrian+curb ROI and remap boxes into crop [0, 1] coords."""
-    B = imgs.shape[0]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute padded pedestrian+curb ROI (rx1, ry1, rw, rh) from the last observed box."""
     last = obs_boxes_norm[:, -1, :]  # (B, 4)
     cx = 0.5 * (last[:, 0] + last[:, 2])
     cy = 0.5 * (last[:, 1] + last[:, 3])
@@ -179,8 +175,33 @@ def crop_ped_context(
     rh = (bh * 1.8).clamp(0.18, 0.85)
     rx1 = (cx - 0.5 * rw).clamp_min(0.0).minimum(1.0 - rw)
     ry1 = (cy - 0.5 * rh).clamp_min(0.0).minimum(1.0 - rh)
-    rx2 = rx1 + rw
-    ry2 = ry1 + rh
+    return rx1, ry1, rw, rh
+
+
+def remap_boxes_to_roi(
+    boxes: torch.Tensor,
+    rx1: torch.Tensor,
+    ry1: torch.Tensor,
+    rw: torch.Tensor,
+    rh: torch.Tensor,
+) -> torch.Tensor:
+    out = boxes.clone()
+    out[..., 0] = (boxes[..., 0] - rx1.unsqueeze(1)) / rw.unsqueeze(1)
+    out[..., 2] = (boxes[..., 2] - rx1.unsqueeze(1)) / rw.unsqueeze(1)
+    out[..., 1] = (boxes[..., 1] - ry1.unsqueeze(1)) / rh.unsqueeze(1)
+    out[..., 3] = (boxes[..., 3] - ry1.unsqueeze(1)) / rh.unsqueeze(1)
+    return out.clamp(0.0, 1.0)
+
+
+def crop_ped_context(
+    imgs: torch.Tensor,
+    obs_boxes_norm: torch.Tensor,
+    pred_boxes_norm: torch.Tensor,
+    crop_hw: tuple[int, int] = (64, 64),
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Crop a padded local pedestrian+curb ROI and remap boxes into crop [0, 1] coords."""
+    B = imgs.shape[0]
+    rx1, ry1, rw, rh = ped_roi_coords(obs_boxes_norm)
 
     Hc, Wc = crop_hw
     gx = torch.linspace(0.0, 1.0, Wc, device=imgs.device, dtype=imgs.dtype).view(1, 1, Wc)
@@ -191,15 +212,11 @@ def crop_ped_context(
     grid = torch.stack([grid_x.expand(B, Hc, Wc), grid_y.expand(B, Hc, Wc)], dim=-1)
     crops = F.grid_sample(imgs, grid, mode="bilinear", padding_mode="border", align_corners=False)
 
-    def _remap(boxes: torch.Tensor) -> torch.Tensor:
-        out = boxes.clone()
-        out[..., 0] = (boxes[..., 0] - rx1.unsqueeze(1)) / rw.unsqueeze(1)
-        out[..., 2] = (boxes[..., 2] - rx1.unsqueeze(1)) / rw.unsqueeze(1)
-        out[..., 1] = (boxes[..., 1] - ry1.unsqueeze(1)) / rh.unsqueeze(1)
-        out[..., 3] = (boxes[..., 3] - ry1.unsqueeze(1)) / rh.unsqueeze(1)
-        return out.clamp(0.0, 1.0)
-
-    return crops, _remap(obs_boxes_norm), _remap(pred_boxes_norm)
+    return (
+        crops,
+        remap_boxes_to_roi(obs_boxes_norm, rx1, ry1, rw, rh),
+        remap_boxes_to_roi(pred_boxes_norm, rx1, ry1, rw, rh),
+    )
 
 
 def render_gpu_overlay(
@@ -282,19 +299,34 @@ class VisualAttentionModule(nn.Module):
         self.backbone.eval()  # Keep ImageNet BatchNorm stats frozen
         return self
 
+    @torch.no_grad()
+    def extract_backbone_feats(self, imgs: torch.Tensor, obs_boxes_norm: torch.Tensor) -> torch.Tensor:
+        """Crop 96x96 local pedestrian+curb ROI and run frozen ResNet18 -> (B, 256, 6, 6)."""
+        crops, _, _ = crop_ped_context(imgs, obs_boxes_norm, obs_boxes_norm, crop_hw=(96, 96))
+        crops_norm = (crops - self.img_mean) / self.img_std
+        return self.backbone(crops_norm)
+
+    def forward_from_feats(
+        self,
+        feat: torch.Tensor,
+        obs_boxes_norm: torch.Tensor,
+        pred_boxes_norm: torch.Tensor,
+    ) -> torch.Tensor:
+        rx1, ry1, rw, rh = ped_roi_coords(obs_boxes_norm)
+        obs_c = remap_boxes_to_roi(obs_boxes_norm, rx1, ry1, rw, rh)
+        pred_c = remap_boxes_to_roi(pred_boxes_norm, rx1, ry1, rw, rh)
+        cov = traj_heatmaps(obs_c, pred_c, grid_hw=feat.shape[-2:])  # (B, 2, 6, 6)
+        h = self.proj(torch.cat([feat, cov], dim=1))  # (B, d_model, 6, 6)
+        return self.pool(h.flatten(2).transpose(1, 2))
+
     def forward(
         self,
         imgs: torch.Tensor,
         obs_boxes_norm: torch.Tensor,
         pred_boxes_norm: torch.Tensor,
     ) -> torch.Tensor:
-        crops, obs_c, pred_c = crop_ped_context(imgs, obs_boxes_norm, pred_boxes_norm, crop_hw=(96, 96))
-        crops_norm = (crops - self.img_mean) / self.img_std
-        with torch.no_grad():
-            feat = self.backbone(crops_norm)  # (B, 256, 6, 6)
-        cov = traj_heatmaps(obs_c, pred_c, grid_hw=feat.shape[-2:])  # (B, 2, 6, 6)
-        h = self.proj(torch.cat([feat, cov], dim=1))  # (B, d_model, 6, 6)
-        return self.pool(h.flatten(2).transpose(1, 2))
+        feat = self.extract_backbone_feats(imgs, obs_boxes_norm)
+        return self.forward_from_feats(feat, obs_boxes_norm, pred_boxes_norm)
 
 
 class TrajFusionNet(nn.Module):
@@ -340,13 +372,18 @@ class TrajFusionNet(nn.Module):
         skip_vam: bool = False,
         obs_flow: torch.Tensor | None = None,
         obs_nbr: torch.Tensor | None = None,
+        vis_feats: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         pred_boxes_norm = self.traj_pred(obs_boxes_norm, obs_speed_norm)
         z_sam = self.sam(obs_boxes_norm, pred_boxes_norm, obs_speed_norm, obs_flow, obs_nbr)
         if self.vam is not None and not skip_vam:
-            if imgs is None:
-                raise ValueError("VisualAttentionModule enabled, but imgs=None")
-            z_vam = self.vis_drop(self.vis_norm(self.vam(imgs, obs_boxes_norm, pred_boxes_norm)))
+            if vis_feats is not None:
+                v_emb = self.vam.forward_from_feats(vis_feats, obs_boxes_norm, pred_boxes_norm.detach())
+            elif imgs is not None:
+                v_emb = self.vam(imgs, obs_boxes_norm, pred_boxes_norm.detach())
+            else:
+                raise ValueError("VisualAttentionModule enabled, but both imgs and vis_feats are None")
+            z_vam = self.vis_drop(self.vis_norm(v_emb))
             z = z_sam + torch.tanh(self.vis_gate) * z_vam
         else:
             z = z_sam
