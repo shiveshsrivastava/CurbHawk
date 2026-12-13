@@ -1,0 +1,19 @@
+[project]
+name = "pcp"
+version = "0.2.0"
+description = "Simple, fast pedestrian crossing prediction inspired by TrajFusionNet (SAM + VAM)"
+requires-python = ">=3.10"
+dependencies = ["numpy", "torch", "scikit-learn", "opencv-python", "ultralytics"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]

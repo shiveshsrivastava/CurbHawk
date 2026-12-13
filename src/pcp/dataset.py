@@ -1,0 +1,359 @@
+"""PIE & JAAD annotation parsing and window sampling.
+
+Supports two explicit sampling modes:
+  - "tte":     Standard benchmark protocol (obs_len=16 ending 30..60 frames before event_frame).
+  - "horizon": Sliding window across entire tracks for realistic live-video deployment
+               (positive if crossing now or within next `horizon` frames; negatives sampled
+               across full non-crossing stretches, avoiding the PIE last_frame-2 artifact).
+"""
+
+from __future__ import annotations
+
+import pickle
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+IMG_W, IMG_H = 1920, 1080
+FPS = 30
+
+PIE_SPLITS = {
+    "train": {"set01", "set02", "set04"},
+    "val": {"set05", "set06"},
+    "test": {"set03"},
+}
+
+CROSS_MAP = {"crossing": 1, "not-crossing": 0, "crossing-irrelevant": 0}
+
+
+@dataclass
+class Track:
+    dataset: str          # "pie" | "jaad"
+    split: str            # "train" | "val" | "test"
+    video_key: str        # e.g. "set01_video_0001" or "jaad_video_0001"
+    video_path: str       # relative path under data/video/
+    ped_id: str
+    frames: np.ndarray    # (T,) int32, strictly increasing
+    boxes: np.ndarray     # (T, 4) float32, pixel x1,y1,x2,y2
+    occlusion: np.ndarray # (T,) int8 (0 none, 1 part, 2 full)
+    crossing: int         # 1 crossing, 0 not crossing, -1 irrelevant
+    event_frame: int      # crossing_point (or first cross_now==1 if missing), else -1
+    cross_now: np.ndarray # (T,) int8 (1 crossing now, 0 not, -1 unknown)
+    speed_obd: np.ndarray | None = None  # (T,) float32 km/h (PIE only)
+
+    @property
+    def label(self) -> int:
+        return int(self.crossing == 1)
+
+
+@dataclass
+class SampleBatch:
+    obs_boxes: np.ndarray   # (N, L, 4) float32 pixel boxes
+    fut_boxes: np.ndarray   # (N, P, 4) float32 pixel boxes (zero-padded if unavailable)
+    fut_mask: np.ndarray    # (N, P) bool
+    obs_speed: np.ndarray   # (N, L, 1) float32 km/h (zeros if unavailable)
+    label: np.ndarray       # (N,) int64
+    tte: np.ndarray         # (N,) int32
+    occlusion: np.ndarray   # (N,) int8
+    video_key: list[str]
+    video_path: list[str]
+    end_frame: np.ndarray   # (N,) int32
+
+    def __len__(self) -> int:
+        return len(self.label)
+
+
+def _parse_boxes(xml_path: Path, labels: set[str]) -> dict[str, dict]:
+    root = ET.parse(xml_path).getroot()
+    peds: dict[str, dict] = {}
+    occ_map = {"none": 0, "part": 1, "full": 2}
+    for tr in root.iter("track"):
+        lbl = tr.get("label")
+        if lbl not in labels:
+            continue
+        for box in tr.iter("box"):
+            if box.get("outside") == "1":
+                continue
+            attrs = {a.get("name"): (a.text or "") for a in box.iter("attribute")}
+            pid = attrs.get("id")
+            if not pid:
+                continue
+            occ_str = attrs.get("occlusion", "")
+            occ = occ_map.get(occ_str, int(box.get("occluded", 0))) if occ_str else int(box.get("occluded", 0))
+            d = peds.setdefault(pid, {"frames": [], "boxes": [], "occ": [], "cross": [], "label": lbl})
+            d["frames"].append(int(box.get("frame")))
+            d["boxes"].append([float(box.get(k)) for k in ("xtl", "ytl", "xbr", "ybr")])
+            d["occ"].append(occ)
+            d["cross"].append(CROSS_MAP.get(attrs.get("cross", ""), -1))
+    for d in peds.values():
+        order = np.argsort(d["frames"], kind="stable")
+        frames = np.asarray(d["frames"], dtype=np.int32)[order]
+        keep = np.r_[True, np.diff(frames) > 0]
+        d["frames"] = frames[keep]
+        d["boxes"] = np.asarray(d["boxes"], dtype=np.float32)[order][keep]
+        d["occ"] = np.asarray(d["occ"], dtype=np.int8)[order][keep]
+        d["cross"] = np.asarray(d["cross"], dtype=np.int8)[order][keep]
+    return peds
+
+
+def _ped_attrs(xml_path: Path) -> dict[str, dict]:
+    root = ET.parse(xml_path).getroot()
+    return {p.get("id"): dict(p.attrib) for p in root.iter("pedestrian")}
+
+
+def load_pie(raw_root: str | Path = "data/raw/PIE") -> list[Track]:
+    ann_root = Path(raw_root) / "annotations"
+    set_to_split = {sid: sp for sp, sids in PIE_SPLITS.items() for sid in sids}
+    tracks: list[Track] = []
+    for set_dir in sorted((ann_root / "annotations").glob("set*")):
+        set_id = set_dir.name
+        split = set_to_split[set_id]
+        for annt in sorted(set_dir.glob("video_*_annt.xml")):
+            video = annt.name.replace("_annt.xml", "")
+            peds = _parse_boxes(annt, {"pedestrian"})
+            attrs = _ped_attrs(ann_root / "annotations_attributes" / set_id / f"{video}_attributes.xml")
+            obd_root = ET.parse(ann_root / "annotations_vehicle" / set_id / f"{video}_obd.xml").getroot()
+            obd = {int(f.get("id")): float(f.get("OBD_speed")) for f in obd_root.iter("frame")}
+            for pid, d in peds.items():
+                a = attrs.get(pid)
+                if a is None:
+                    continue
+                cp = int(a.get("crossing_point", -1))
+                sp = np.array([obd.get(int(fr), np.nan) for fr in d["frames"]], dtype=np.float32)
+                if np.isnan(sp).any():
+                    idx = np.arange(len(sp))
+                    ok = ~np.isnan(sp)
+                    sp = np.interp(idx, idx[ok], sp[ok]).astype(np.float32) if ok.any() else np.zeros_like(sp)
+                tracks.append(Track(
+                    dataset="pie", split=split,
+                    video_key=f"{set_id}_{video}", video_path=f"{set_id}/{video}.mp4",
+                    ped_id=pid, frames=d["frames"], boxes=d["boxes"], occlusion=d["occ"],
+                    crossing=int(a["crossing"]), event_frame=cp,
+                    cross_now=d["cross"], speed_obd=sp,
+                ))
+    return tracks
+
+
+def load_jaad(raw_root: str | Path = "data/raw/JAAD", split_type: str = "default") -> list[Track]:
+    root = Path(raw_root)
+    split_of: dict[str, str] = {}
+    for sp in ("train", "val", "test"):
+        for v in (root / "split_ids" / split_type / f"{sp}.txt").read_text().split():
+            split_of[v] = sp
+    tracks: list[Track] = []
+    for annt in sorted((root / "annotations").glob("video_*.xml")):
+        video = annt.stem
+        if video not in split_of:
+            continue
+        peds = _parse_boxes(annt, {"pedestrian", "ped"})
+        attrs = _ped_attrs(root / "annotations_attributes" / f"{video}_attributes.xml")
+        for pid, d in peds.items():
+            a = attrs.get(pid, {})
+            is_beh = d["label"] == "pedestrian"
+            crossing = int(a.get("crossing", -1)) if is_beh else -1
+            cp = int(a.get("crossing_point", -1)) if a else -1
+            cross_now = d["cross"] if is_beh else np.zeros(len(d["frames"]), dtype=np.int8)
+            # For JAAD crossers missing crossing_point, use the first annotated crossing frame
+            if cp < 0 and crossing == 1:
+                on = np.flatnonzero(cross_now == 1)
+                if len(on):
+                    cp = int(d["frames"][on[0]])
+            tracks.append(Track(
+                dataset="jaad", split=split_of[video],
+                video_key=f"jaad_{video}", video_path=f"jaad/{video}.mp4",
+                ped_id=pid, frames=d["frames"], boxes=d["boxes"], occlusion=d["occ"],
+                crossing=crossing, event_frame=cp, cross_now=cross_now, speed_obd=None,
+            ))
+    return tracks
+
+
+def load_tracks(dataset: str, cache_dir: str | Path = "data/cache") -> list[Track]:
+    cache = Path(cache_dir) / f"{dataset}_tracks_v2.pkl"
+    if cache.exists():
+        return pickle.loads(cache.read_bytes())
+    tracks = load_pie() if dataset == "pie" else load_jaad()
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_bytes(pickle.dumps(tracks))
+    return tracks
+
+
+def _contiguous_runs(frames: np.ndarray) -> list[tuple[int, int]]:
+    """Return [start_idx, end_idx_inclusive] slices of consecutive frame numbers."""
+    if len(frames) == 0:
+        return []
+    breaks = np.flatnonzero(np.diff(frames) != 1)
+    starts = np.r_[0, breaks + 1]
+    ends = np.r_[breaks, len(frames) - 1]
+    return list(zip(starts.tolist(), ends.tolist()))
+
+
+def build_samples(
+    tracks: list[Track],
+    obs_len: int = 16,
+    pred_len: int = 30,
+    sampling: str = "horizon",
+    tte_range: tuple[int, int] = (30, 60),
+    tte_stride: int = 6,
+    horizon: int = 60,
+    pos_stride: int = 4,
+    neg_stride: int = 12,
+    min_height: float = 20.0,
+) -> SampleBatch:
+    """Slice fixed-length observation windows + optional future boxes from tracks."""
+    obs_b, fut_b, fut_m, obs_s = [], [], [], []
+    labels, ttes, occs, vkeys, vpaths, end_frs = [], [], [], [], [], []
+
+    for t in tracks:
+        f_to_i = {int(f): idx for idx, f in enumerate(t.frames)}
+        spd = t.speed_obd if t.speed_obd is not None else np.zeros(len(t.frames), dtype=np.float32)
+
+        if sampling == "tte":
+            ev = t.event_frame if t.event_frame >= 0 else int(t.frames[-1])
+            lo, hi = tte_range
+            cand = []
+            for d in range(lo, hi + 1, tte_stride):
+                j = f_to_i.get(ev - d)
+                if j is not None:
+                    cand.append((j, t.label, d))
+        elif sampling == "horizon":
+            cand = []
+            for s_idx, e_idx in _contiguous_runs(t.frames):
+                for j in range(s_idx + obs_len - 1, e_idx + 1):
+                    end_f = int(t.frames[j])
+                    cn = int(t.cross_now[j])
+                    dt = (t.event_frame - end_f) if t.event_frame >= 0 else -1
+                    if cn == 1 or (t.label == 1 and 0 <= dt <= horizon):
+                        # Positive: currently crossing or starts within `horizon` frames
+                        if (j - (s_idx + obs_len - 1)) % pos_stride == 0:
+                            cand.append((j, 1, max(dt, 0)))
+                    elif cn == 0 and not (t.label == 1 and 0 <= dt <= horizon + 15):
+                        # Negative: explicitly not crossing now and not about to cross soon
+                        if (j - (s_idx + obs_len - 1)) % neg_stride == 0:
+                            cand.append((j, 0, -1))
+        else:
+            raise ValueError(f"Unknown sampling mode: {sampling}")
+
+        for j, y, d in cand:
+            j0 = j - obs_len + 1
+            if j0 < 0 or int(t.frames[j] - t.frames[j0]) != obs_len - 1:
+                continue
+            ob = t.boxes[j0 : j + 1]
+            if float(ob[-1, 3] - ob[-1, 1]) < min_height:
+                continue
+
+            fb = np.zeros((pred_len, 4), dtype=np.float32)
+            fm = np.zeros(pred_len, dtype=bool)
+            end_f = int(t.frames[j])
+            for k in range(pred_len):
+                fi = f_to_i.get(end_f + 1 + k)
+                if fi is not None:
+                    fb[k] = t.boxes[fi]
+                    fm[k] = True
+
+            obs_b.append(ob)
+            fut_b.append(fb)
+            fut_m.append(fm)
+            obs_s.append(spd[j0 : j + 1, None])
+            labels.append(y)
+            ttes.append(d)
+            occs.append(int(t.occlusion[j0 : j + 1].max()))
+            vkeys.append(t.video_key)
+            vpaths.append(t.video_path)
+            end_frs.append(end_f)
+
+    n = len(labels)
+    if n == 0:
+        return SampleBatch(
+            obs_boxes=np.zeros((0, obs_len, 4), np.float32),
+            fut_boxes=np.zeros((0, pred_len, 4), np.float32),
+            fut_mask=np.zeros((0, pred_len), bool),
+            obs_speed=np.zeros((0, obs_len, 1), np.float32),
+            label=np.zeros(0, np.int64),
+            tte=np.zeros(0, np.int32),
+            occlusion=np.zeros(0, np.int8),
+            video_key=[],
+            video_path=[],
+            end_frame=np.zeros(0, np.int32),
+        )
+    return SampleBatch(
+        obs_boxes=np.stack(obs_b),
+        fut_boxes=np.stack(fut_b),
+        fut_mask=np.stack(fut_m),
+        obs_speed=np.stack(obs_s),
+        label=np.asarray(labels, dtype=np.int64),
+        tte=np.asarray(ttes, dtype=np.int32),
+        occlusion=np.asarray(occs, dtype=np.int8),
+        video_key=vkeys,
+        video_path=vpaths,
+        end_frame=np.asarray(end_frs, dtype=np.int32),
+    )
+
+
+def ensure_frame_cache(
+    batches: list[SampleBatch],
+    video_root: str | Path = "data/video",
+    cache_dir: str | Path = "data/frame_cache",
+    hw: tuple[int, int] = (180, 320),
+) -> Path:
+    """Decode and resize ONLY the unique end_frames needed by VAM into compact JPEGs."""
+    cache_root = Path(cache_dir)
+    needed: dict[tuple[str, str], set[int]] = {}
+    for b in batches:
+        for vk, vp, fr in zip(b.video_key, b.video_path, b.end_frame.tolist()):
+            needed.setdefault((vk, vp), set()).add(fr)
+
+    for (vk, vp), frames in sorted(needed.items()):
+        vdir = cache_root / vk
+        missing = [f for f in sorted(frames) if not (vdir / f"{f:06d}.jpg").exists()]
+        if not missing:
+            continue
+        vpath = Path(video_root) / vp
+        if not vpath.exists():
+            continue
+        vdir.mkdir(parents=True, exist_ok=True)
+        want = set(missing)
+        last = max(missing)
+        cap = cv2.VideoCapture(str(vpath))
+        f = -1
+        while f < last:
+            if not cap.grab():
+                break
+            f += 1
+            if f not in want:
+                continue
+            ok, img = cap.retrieve()
+            if ok:
+                small = cv2.resize(img, (hw[1], hw[0]), interpolation=cv2.INTER_AREA)
+                cv2.imwrite(str(vdir / f"{f:06d}.jpg"), small, [cv2.IMWRITE_JPEG_QUALITY, 90])
+        cap.release()
+    return cache_root
+
+
+def draw_trajectory_overlay(
+    img_bgr: np.ndarray,
+    obs_boxes: np.ndarray,
+    pred_boxes: np.ndarray,
+    src_wh: tuple[int, int] = (IMG_W, IMG_H),
+) -> np.ndarray:
+    """TrajFusionNet VAM representation: overlay observed (green) and predicted (red) boxes."""
+    out = img_bgr.copy()
+    H, W = out.shape[:2]
+    sx, sy = W / src_wh[0], H / src_wh[1]
+
+    def _draw_seq(boxes: np.ndarray, color: tuple[int, int, int], step: int = 3):
+        pts = []
+        for i, b in enumerate(boxes):
+            x1, y1, x2, y2 = int(b[0] * sx), int(b[1] * sy), int(b[2] * sx), int(b[3] * sy)
+            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+            pts.append((cx, cy))
+            if i % step == 0 or i == len(boxes) - 1:
+                cv2.rectangle(out, (x1, y1), (x2, y2), color, 1)
+        for p0, p1 in zip(pts[:-1], pts[1:]):
+            cv2.line(out, p0, p1, color, 2)
+
+    _draw_seq(obs_boxes, (0, 220, 0), step=5)
+    _draw_seq(pred_boxes, (0, 0, 240), step=6)
+    return out

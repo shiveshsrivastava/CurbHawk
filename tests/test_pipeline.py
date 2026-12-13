@@ -1,0 +1,143 @@
+import numpy as np
+import torch
+
+from pcp.dataset import Track, build_samples
+from pcp.features import boxes_to_motion, normalize_boxes
+from pcp.infer import _resolve_threshold, _smooth_probs
+from pcp.model import TrajFusionNet
+from pcp.train import _random_hflip, train_model
+
+
+def _make_track(n=120, crossing=1, event_frame=90, gap_at=None, cross_start=None):
+    frames = np.arange(n, dtype=np.int32)
+    if gap_at is not None:
+        frames = np.r_[frames[:gap_at], frames[gap_at:] + 5]
+    boxes = np.stack([100 + frames, np.full(n, 200), 140 + frames, np.full(n, 320)], axis=1).astype(np.float32)
+    cn = np.zeros(n, dtype=np.int8)
+    if cross_start is not None:
+        cn[cross_start:] = 1
+    return Track(
+        dataset="pie", split="train", video_key="set01_video_0001", video_path="set01/video_0001.mp4",
+        ped_id="p1", frames=frames, boxes=boxes, occlusion=np.zeros(n, np.int8),
+        crossing=crossing, event_frame=event_frame, cross_now=cn,
+        speed_obd=np.full(n, 20.0, dtype=np.float32),
+    )
+
+
+def test_tte_sampling_and_future_mask():
+    t = _make_track(n=120, crossing=1, event_frame=90)
+    b = build_samples([t], obs_len=16, pred_len=30, sampling="tte", tte_range=(30, 60), tte_stride=6)
+    assert len(b) == 6
+    assert list(b.tte) == [30, 36, 42, 48, 54, 60]
+    assert b.fut_boxes.shape == (6, 30, 4)
+    assert b.fut_mask.all()
+    assert (b.label == 1).all()
+
+
+def test_horizon_sampling_covers_full_non_crossing_track():
+    t_nc = _make_track(n=120, crossing=0, event_frame=-1)
+    b_nc = build_samples([t_nc], obs_len=16, pred_len=30, sampling="horizon", neg_stride=10)
+    assert len(b_nc) >= 8
+    assert (b_nc.label == 0).all()
+    # Early and late parts of the track are both represented (not only last_frame-2)
+    assert b_nc.end_frame.min() < 30 and b_nc.end_frame.max() > 90
+
+
+def test_horizon_sampling_labels_imminent_and_active_crossing():
+    t_c = _make_track(n=120, crossing=1, event_frame=90, cross_start=90)
+    b_c = build_samples([t_c], obs_len=16, pred_len=30, sampling="horizon", horizon=30, pos_stride=1, neg_stride=1)
+    # Positive for frames in [60, 119], negative before 45 (horizon+15 buffer)
+    pos_frames = b_c.end_frame[b_c.label == 1]
+    neg_frames = b_c.end_frame[b_c.label == 0]
+    assert pos_frames.min() == 60 and pos_frames.max() == 119
+    assert neg_frames.max() < 45
+
+
+def test_skips_frame_gaps():
+    t = _make_track(n=120, crossing=1, event_frame=100, gap_at=60)
+    b = build_samples([t], obs_len=16, pred_len=30, sampling="tte")
+    assert list(b.tte) == [42, 48, 54, 60]
+
+
+def test_trajfusion_sam_and_vam_shapes_and_grads():
+    obs = normalize_boxes(torch.tensor(_make_track().boxes[:16]).unsqueeze(0).repeat(4, 1, 1))
+    spd = torch.randn(4, 16, 1)
+    imgs = torch.rand(4, 3, 180, 320)
+
+    m_sam = TrajFusionNet(obs_len=16, pred_len=30, use_speed=True, use_visual=False)
+    logit, pred_b = m_sam(obs, spd)
+    assert logit.shape == (4,) and pred_b.shape == (4, 30, 4)
+    (logit.sum() + pred_b.sum()).backward()
+
+    m_vis = TrajFusionNet(obs_len=16, pred_len=30, use_speed=False, use_visual=True, rich_motion=True)
+    logit_v, pred_bv = m_vis(obs, imgs=imgs)
+    assert logit_v.shape == (4,) and pred_bv.shape == (4, 30, 4)
+    (logit_v.sum() + pred_bv.sum()).backward()
+
+
+def test_motion_features_shape():
+    b = torch.rand(3, 16, 4)
+    assert boxes_to_motion(b).shape == (3, 16, 8)
+    assert boxes_to_motion(b, rich=True).shape == (3, 16, 14)
+
+
+def test_train_checkpoint_roundtrip():
+    pos = [_make_track(n=120, crossing=1, event_frame=90, cross_start=90) for _ in range(3)]
+    neg = [_make_track(n=120, crossing=0, event_frame=-1) for _ in range(3)]
+    tr = build_samples(pos + neg, obs_len=16, pred_len=30, sampling="horizon", horizon=30, pos_stride=4, neg_stride=4)
+    splits = {"train": tr, "val": tr, "test_pie": tr}
+    ckpt, info, eval_res = train_model(splits, epochs=2, bs=16, device="cpu")
+    assert "test_pie" in eval_res and 0.0 <= info["thr"] <= 1.0
+
+    m = TrajFusionNet(**ckpt["cfg"]).eval()
+    m.load_state_dict(ckpt["state_dict"])
+    x = normalize_boxes(torch.from_numpy(tr.obs_boxes[:4]))
+    with torch.no_grad():
+        logit, pred = m(x)
+    assert logit.shape == (4,) and pred.shape == (4, 30, 4)
+
+
+def test_random_hflip_mirrors_boxes_and_images():
+    obs = torch.tensor([[[0.1, 0.2, 0.3, 0.8]] * 16], dtype=torch.float32)
+    fut = torch.tensor([[[0.2, 0.2, 0.4, 0.8]] * 30], dtype=torch.float32)
+    imgs = torch.arange(3 * 4 * 6, dtype=torch.float32).reshape(1, 3, 4, 6)
+    torch.manual_seed(0)
+    # Run enough times to observe both flipped and unflipped or force seed where flip=True
+    for s in range(10):
+        torch.manual_seed(s)
+        fo, ff, fi = _random_hflip(obs, fut, imgs)
+        if not torch.allclose(fo, obs):
+            assert torch.allclose(fo[0, :, 0], torch.full((16,), 0.7))
+            assert torch.allclose(fo[0, :, 2], torch.full((16,), 0.9))
+            assert torch.allclose(ff[0, :, 0], torch.full((30,), 0.6))
+            assert torch.allclose(ff[0, :, 2], torch.full((30,), 0.8))
+            assert torch.equal(fi[0], imgs[0].flip(-1))
+            break
+    else:
+        raise AssertionError("Expected at least one horizontal flip")
+
+
+def test_smooth_probs_ema_and_reset():
+    keys = [(1, 10), (1, 11), (1, 15), (2, 10)]
+    raw = np.array([0.8, 0.2, 0.6, 0.4], dtype=np.float32)
+    sm = _smooth_probs(keys, raw, alpha=0.5)
+    assert np.isclose(sm[(1, 10)], 0.8)
+    assert np.isclose(sm[(1, 11)], 0.5)  # 0.5*0.2 + 0.5*0.8
+    assert np.isclose(sm[(1, 15)], 0.6)  # gap resets EMA
+    assert np.isclose(sm[(2, 10)], 0.4)  # new track resets EMA
+
+
+def test_resolve_threshold():
+    ckpt = {"thr": 0.40, "thr_f05": 0.64}
+    assert _resolve_threshold(ckpt) == 0.40
+    assert _resolve_threshold(ckpt, use_f05=True) == 0.64
+    assert _resolve_threshold(ckpt, thr_override=0.50, use_f05=True) == 0.50
+    assert _resolve_threshold({"thr": 0.32}, use_f05=True) == 0.32
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and callable(fn):
+            fn()
+            print(f"PASS {name}")
+

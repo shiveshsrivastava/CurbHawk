@@ -1,0 +1,9 @@
+/data/
+/checkpoints/
+/results/
+/.venv-track
+/yolo11m.pt
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/

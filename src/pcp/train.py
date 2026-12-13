@@ -1,0 +1,352 @@
+"""Unified, fast training & evaluation for TrajFusionNet.
+
+Examples:
+    # Benchmark mode (PIE + JAAD, SAM-only, ~10 s)
+    PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --sampling tte
+
+    # Live-video horizon mode with VAM visual branch
+    PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --sampling horizon --visual
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+from sklearn.metrics import accuracy_score, f1_score, fbeta_score, precision_score, recall_score, roc_auc_score
+from torch import nn
+from torch.utils.data import DataLoader, Dataset
+
+from .dataset import IMG_H, IMG_W, SampleBatch, build_samples, ensure_frame_cache, load_tracks
+from .features import normalize_boxes
+from .model import TrajFusionNet
+
+
+class WindowDataset(Dataset):
+    def __init__(
+        self,
+        batch: SampleBatch,
+        speed_mean: float = 0.0,
+        speed_std: float = 1.0,
+        frame_cache: Path | None = None,
+    ):
+        self.obs_boxes = normalize_boxes(torch.from_numpy(batch.obs_boxes))
+        self.fut_boxes = normalize_boxes(torch.from_numpy(batch.fut_boxes))
+        self.fut_mask = torch.from_numpy(batch.fut_mask)
+        sp = (batch.obs_speed - speed_mean) / max(speed_std, 1e-6)
+        self.obs_speed = torch.from_numpy(sp).float()
+        self.label = torch.from_numpy(batch.label).float()
+        self.frame_cache = frame_cache
+        self.vkeys = batch.video_key
+        self.end_frames = batch.end_frame
+
+    def __len__(self) -> int:
+        return len(self.label)
+
+    def __getitem__(self, idx: int):
+        item = (self.obs_boxes[idx], self.fut_boxes[idx], self.fut_mask[idx], self.obs_speed[idx], self.label[idx])
+        if self.frame_cache is None:
+            return item
+        p = self.frame_cache / self.vkeys[idx] / f"{int(self.end_frames[idx]):06d}.jpg"
+        bgr = cv2.imread(str(p))
+        if bgr is None:
+            img = torch.zeros(3, 180, 320, dtype=torch.uint8)
+        else:
+            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            img = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1)))
+        return (*item, img)
+
+
+def concat_batches(batches: list[SampleBatch]) -> SampleBatch:
+    batches = [b for b in batches if len(b)]
+    return SampleBatch(
+        obs_boxes=np.concatenate([b.obs_boxes for b in batches]),
+        fut_boxes=np.concatenate([b.fut_boxes for b in batches]),
+        fut_mask=np.concatenate([b.fut_mask for b in batches]),
+        obs_speed=np.concatenate([b.obs_speed for b in batches]),
+        label=np.concatenate([b.label for b in batches]),
+        tte=np.concatenate([b.tte for b in batches]),
+        occlusion=np.concatenate([b.occlusion for b in batches]),
+        video_key=[k for b in batches for k in b.video_key],
+        video_path=[p for b in batches for p in b.video_path],
+        end_frame=np.concatenate([b.end_frame for b in batches]),
+    )
+
+
+def eval_metrics(y: np.ndarray, probs: np.ndarray, thr: float) -> dict[str, float]:
+    pred = (probs >= thr).astype(int)
+    return {
+        "n": int(len(y)),
+        "pos": int(y.sum()),
+        "auc": float(roc_auc_score(y, probs)) if len(np.unique(y)) == 2 else float("nan"),
+        "f1": float(f1_score(y, pred, zero_division=0)),
+        "precision": float(precision_score(y, pred, zero_division=0)),
+        "recall": float(recall_score(y, pred, zero_division=0)),
+        "acc": float(accuracy_score(y, pred)),
+    }
+
+
+def tune_threshold(y: np.ndarray, probs: np.ndarray, beta: float = 1.0) -> float:
+    grid = np.round(np.arange(0.10, 0.901, 0.02), 2)
+    scores = [fbeta_score(y, (probs >= t).astype(int), beta=beta, zero_division=0) for t in grid]
+    return float(grid[int(np.argmax(scores))])
+
+
+def _random_hflip(
+    obs_b: torch.Tensor,
+    fut_b: torch.Tensor,
+    imgs: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Randomly mirror normalized boxes (and scene images) horizontally with p=0.5."""
+    flip = torch.rand(obs_b.shape[0], device=obs_b.device) < 0.5
+    if not flip.any():
+        return obs_b, fut_b, imgs
+    flipped = []
+    for b in (obs_b, fut_b):
+        b = b.clone()
+        x1 = 1.0 - b[flip, :, 2]
+        x2 = 1.0 - b[flip, :, 0]
+        b[flip, :, 0] = x1
+        b[flip, :, 2] = x2
+        flipped.append(b)
+    if imgs is not None:
+        imgs = imgs.clone()
+        imgs[flip] = imgs[flip].flip(-1)
+    return flipped[0], flipped[1], imgs
+
+
+@torch.no_grad()
+def predict_loader(model: TrajFusionNet, loader: DataLoader, device: str, use_visual: bool) -> tuple[np.ndarray, float]:
+    model.eval()
+    probs, sq_err, n_pts = [], 0.0, 0
+    for batch in loader:
+        obs_b, fut_b, fut_m, obs_s, _ = batch[:5]
+        obs_b, obs_s = obs_b.to(device), obs_s.to(device)
+        imgs = batch[5].to(device, non_blocking=True).float() / 255.0 if use_visual else None
+        with torch.amp.autocast("cuda", enabled=(device == "cuda")):
+            logit, pred_b = model(obs_b, obs_s if model.use_speed else None, imgs)
+        probs.append(torch.sigmoid(logit).float().cpu().numpy())
+        if fut_m.any():
+            fut_b, fut_m = fut_b.to(device), fut_m.to(device)
+            # Pixel L1 box center error on valid future frames
+            c_pred = 0.5 * (pred_b[..., :2] + pred_b[..., 2:])
+            c_true = 0.5 * (fut_b[..., :2] + fut_b[..., 2:])
+            scale = pred_b.new_tensor([IMG_W, IMG_H])
+            dist = torch.linalg.norm((c_pred - c_true) * scale, dim=-1)
+            sq_err += float(dist[fut_m].sum().item())
+            n_pts += int(fut_m.sum().item())
+    return np.concatenate(probs), sq_err / max(n_pts, 1)
+
+
+def train_model(
+    splits: dict[str, SampleBatch],
+    use_speed: bool = False,
+    use_visual: bool = False,
+    obs_len: int = 16,
+    pred_len: int = 30,
+    epochs: int = 30,
+    patience: int = 6,
+    bs: int = 256,
+    lr: float = 1e-3,
+    traj_weight: float = 5.0,
+    seed: int = 0,
+    device: str | None = None,
+    frame_cache: Path | None = None,
+    hflip: bool = True,
+    fbeta: float = 1.0,
+    rich_motion: bool = True,
+):
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    tr = splits["train"]
+    sp_mean = float(tr.obs_speed.mean()) if use_speed else 0.0
+    sp_std = float(tr.obs_speed.std() + 1e-6) if use_speed else 1.0
+
+    eval_bs = bs if use_visual else bs * 2
+    ds_tr = WindowDataset(tr, sp_mean, sp_std, frame_cache if use_visual else None)
+    ds_va = WindowDataset(splits["val"], sp_mean, sp_std, frame_cache if use_visual else None)
+    # num_workers=0 avoids spawning multi-hundred-MB forkserver workers per epoch on low-RAM hosts
+    ld_tr = DataLoader(ds_tr, batch_size=bs, shuffle=True, num_workers=0)
+    ld_va = DataLoader(ds_va, batch_size=eval_bs, shuffle=False, num_workers=0)
+
+    model = TrajFusionNet(
+        obs_len=obs_len, pred_len=pred_len, use_speed=use_speed,
+        use_visual=use_visual, rich_motion=rich_motion,
+    ).to(device)
+
+    pos_cnt = max(int(tr.label.sum()), 1)
+    neg_cnt = max(len(tr) - pos_cnt, 1)
+    bce = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(neg_cnt / pos_cnt, device=device))
+    smooth_l1 = nn.SmoothL1Loss(reduction="none")
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=lr * 0.05)
+    scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda"))
+
+    best_auc, best_state, bad = -1.0, None, 0
+    for ep in range(1, epochs + 1):
+        model.train()
+        for batch in ld_tr:
+            obs_b, fut_b, fut_m, obs_s, y = batch[:5]
+            obs_b = obs_b.to(device, non_blocking=True)
+            fut_b = fut_b.to(device, non_blocking=True)
+            fut_m = fut_m.to(device, non_blocking=True)
+            obs_s = obs_s.to(device, non_blocking=True)
+            y = y.to(device, non_blocking=True)
+            imgs = batch[5].to(device, non_blocking=True).float() / 255.0 if use_visual else None
+            if hflip:
+                obs_b, fut_b, imgs = _random_hflip(obs_b, fut_b, imgs)
+
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast("cuda", enabled=(device == "cuda")):
+                logit, pred_b = model(obs_b, obs_s if use_speed else None, imgs)
+                loss_cls = bce(logit, y)
+                if fut_m.any():
+                    loss_traj = smooth_l1(pred_b, fut_b)[fut_m].mean()
+                    loss = loss_cls + traj_weight * loss_traj
+                else:
+                    loss = loss_cls
+            scaler.scale(loss).backward()
+            scaler.step(opt)
+            scaler.update()
+
+        sched.step()
+
+        va_p, va_ade = predict_loader(model, ld_va, device, use_visual)
+        va_auc = roc_auc_score(splits["val"].label, va_p) if len(np.unique(splits["val"].label)) == 2 else 0.0
+        if ep == 1 or ep % 5 == 0:
+            print(f"  ep {ep:02d} val_auc={va_auc:.3f} ade={va_ade:.1f}px", flush=True)
+        if va_auc > best_auc:
+            best_auc, bad = va_auc, 0
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        else:
+            bad += 1
+            if bad >= patience:
+                break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    va_p, va_ade = predict_loader(model, ld_va, device, use_visual)
+    thr = tune_threshold(splits["val"].label, va_p, beta=fbeta)
+    thr_f05 = tune_threshold(splits["val"].label, va_p, beta=0.5)
+
+    info = {
+        "val_auc": float(best_auc), "val_ade_px": float(va_ade),
+        "thr": thr, "thr_f05": thr_f05, "epochs": ep,
+    }
+    eval_fns = {}
+    for name, sb in splits.items():
+        if name in ("train", "val") or len(sb) == 0:
+            continue
+        ld = DataLoader(WindowDataset(sb, sp_mean, sp_std, frame_cache if use_visual else None),
+                        batch_size=eval_bs, shuffle=False, num_workers=0)
+        p, ade = predict_loader(model, ld, device, use_visual)
+        m = eval_metrics(sb.label, p, thr)
+        m["ade_px"] = float(ade)
+        eval_fns[name] = m
+
+    ckpt = {
+        "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
+        "cfg": {
+            "obs_len": obs_len, "pred_len": pred_len, "use_speed": use_speed,
+            "use_visual": use_visual, "rich_motion": rich_motion,
+        },
+        "speed_mean": sp_mean,
+        "speed_std": sp_std,
+        "thr": thr,
+        "thr_f05": thr_f05,
+    }
+    return ckpt, info, eval_fns
+
+
+def build_dataset_splits(
+    datasets: tuple[str, ...],
+    sampling: str,
+    obs_len: int = 16,
+    pred_len: int = 30,
+) -> dict[str, SampleBatch]:
+    all_tracks = {ds: load_tracks(ds) for ds in ("pie", "jaad")}
+    out: dict[str, list[SampleBatch]] = {"train": [], "val": []}
+    for ds in datasets:
+        for sp in ("train", "val"):
+            ts = [t for t in all_tracks[ds] if t.split == sp]
+            out[sp].append(build_samples(ts, obs_len=obs_len, pred_len=pred_len, sampling=sampling))
+    splits = {"train": concat_batches(out["train"]), "val": concat_batches(out["val"])}
+    splits["test_pie"] = build_samples(
+        [t for t in all_tracks["pie"] if t.split == "test"],
+        obs_len=obs_len, pred_len=pred_len, sampling=sampling,
+    )
+    jaad_test = [t for t in all_tracks["jaad"] if t.split == "test"]
+    splits["test_jaad"] = build_samples(jaad_test, obs_len=obs_len, pred_len=pred_len, sampling=sampling)
+    splits["test_jaad_beh"] = build_samples(
+        [t for t in jaad_test if t.ped_id.endswith("b")],
+        obs_len=obs_len, pred_len=pred_len, sampling=sampling,
+    )
+    return splits
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--datasets", nargs="+", default=["pie", "jaad"], choices=["pie", "jaad"])
+    ap.add_argument("--sampling", default="tte", choices=["tte", "horizon"])
+    ap.add_argument("--speed", action="store_true", help="include PIE OBD speed (PIE-only)")
+    ap.add_argument("--visual", action="store_true", help="enable VAM (LKA visual trajectory overlay)")
+    ap.add_argument("--epochs", type=int, default=30)
+    ap.add_argument("--bs", type=int, default=256)
+    ap.add_argument("--lr", type=float, default=1e-3)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--no-hflip", action="store_true", help="disable random horizontal flip augmentation")
+    ap.add_argument("--basic-motion", action="store_true", help="use legacy 8-D motion features instead of 14-D")
+    ap.add_argument("--fbeta", type=float, default=1.0, help="val F-beta for threshold tuning (e.g. 0.5 favors precision)")
+    ap.add_argument("--ckpt", type=Path, default=None)
+    ap.add_argument("--out", type=Path, default=None)
+    args = ap.parse_args()
+
+    if args.speed and "jaad" in args.datasets:
+        raise SystemExit("Do not mix PIE OBD speed with JAAD (JAAD has no speed sensor). Use --datasets pie --speed.")
+
+    t0 = time.time()
+    splits = build_dataset_splits(tuple(args.datasets), args.sampling)
+    print({k: (len(v), int(v.label.sum())) for k, v in splits.items()}, f"[{time.time() - t0:.1f}s]")
+
+    frame_cache = None
+    if args.visual:
+        t1 = time.time()
+        frame_cache = ensure_frame_cache(list(splits.values()))
+        print(f"frame cache ready at {frame_cache} [{time.time() - t1:.1f}s]")
+
+    ckpt, info, eval_res = train_model(
+        splits,
+        use_speed=args.speed,
+        use_visual=args.visual,
+        epochs=args.epochs,
+        bs=args.bs,
+        lr=args.lr,
+        seed=args.seed,
+        frame_cache=frame_cache,
+        hflip=not args.no_hflip,
+        fbeta=args.fbeta,
+        rich_motion=not args.basic_motion,
+    )
+    print(f"trained in {time.time() - t0:.1f}s | val_auc={info['val_auc']:.3f} thr={info['thr']:.2f} ade={info['val_ade_px']:.1f}px")
+    for k, m in eval_res.items():
+        print(f"  {k:14s} AUC={m['auc']:.3f}  F1={m['f1']:.3f}  P={m['precision']:.3f}  R={m['recall']:.3f}  ADE={m['ade_px']:.1f}px")
+
+    tag = f"trajfusion_{'_'.join(args.datasets)}_{args.sampling}{'_vis' if args.visual else ''}{'_spd' if args.speed else ''}"
+    ckpt_path = args.ckpt or Path(f"checkpoints/{tag}.pt")
+    out_path = args.out or Path(f"results/{tag}.json")
+    ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(ckpt, ckpt_path)
+    out_path.write_text(json.dumps({"info": info, "eval": eval_res}, indent=2))
+    print(f"saved {ckpt_path} and {out_path}")
+
+
+if __name__ == "__main__":
+    main()
