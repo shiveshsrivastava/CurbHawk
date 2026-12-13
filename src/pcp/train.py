@@ -120,16 +120,30 @@ def _random_hflip(
     return flipped[0], flipped[1], imgs
 
 
+def _jitter_images(imgs: torch.Tensor) -> torch.Tensor:
+    """Mild per-sample brightness/contrast jitter so visual branch ignores clip exposure."""
+    B = imgs.shape[0]
+    gain = torch.empty(B, 1, 1, 1, device=imgs.device, dtype=imgs.dtype).uniform_(0.8, 1.2)
+    bias = torch.empty(B, 1, 1, 1, device=imgs.device, dtype=imgs.dtype).uniform_(-0.08, 0.08)
+    return (imgs * gain + bias).clamp(0.0, 1.0)
+
+
 @torch.no_grad()
-def predict_loader(model: TrajFusionNet, loader: DataLoader, device: str, use_visual: bool) -> tuple[np.ndarray, float]:
+def predict_loader(
+    model: TrajFusionNet,
+    loader: DataLoader,
+    device: str,
+    use_visual: bool,
+    skip_vam: bool = False,
+) -> tuple[np.ndarray, float]:
     model.eval()
     probs, sq_err, n_pts = [], 0.0, 0
     for batch in loader:
         obs_b, fut_b, fut_m, obs_s, _ = batch[:5]
         obs_b, obs_s = obs_b.to(device), obs_s.to(device)
-        imgs = batch[5].to(device, non_blocking=True).float() / 255.0 if use_visual else None
+        imgs = batch[5].to(device, non_blocking=True).float() / 255.0 if (use_visual and not skip_vam) else None
         with torch.amp.autocast("cuda", enabled=(device == "cuda")):
-            logit, pred_b = model(obs_b, obs_s if model.use_speed else None, imgs)
+            logit, pred_b = model(obs_b, obs_s if model.use_speed else None, imgs, skip_vam=skip_vam)
         probs.append(torch.sigmoid(logit).float().cpu().numpy())
         if fut_m.any():
             fut_b, fut_m = fut_b.to(device), fut_m.to(device)
@@ -185,11 +199,22 @@ def train_model(
     neg_cnt = max(len(tr) - pos_cnt, 1)
     bce = nn.BCEWithLogitsLoss(pos_weight=torch.tensor(neg_cnt / pos_cnt, device=device))
     smooth_l1 = nn.SmoothL1Loss(reduction="none")
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    if use_visual:
+        vis_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith(("vam.", "vis_"))]
+        base_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith(("vam.", "vis_"))]
+        opt = torch.optim.AdamW([
+            {"params": base_params, "lr": lr, "weight_decay": 1e-4},
+            {"params": vis_params, "lr": lr * 0.3, "weight_decay": 1e-2},
+        ])
+    else:
+        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     scaler = torch.amp.GradScaler("cuda", enabled=(device == "cuda"))
 
+    warmup_ep = 5 if (use_visual and epochs > 8) else 0
+    eff_patience = max(patience, 8) if use_visual else patience
     best_auc, best_state, bad = -1.0, None, 0
     for ep in range(1, epochs + 1):
+        skip_vam = ep <= warmup_ep
         model.train()
         for batch in ld_tr:
             obs_b, fut_b, fut_m, obs_s, y = batch[:5]
@@ -198,13 +223,15 @@ def train_model(
             fut_m = fut_m.to(device, non_blocking=True)
             obs_s = obs_s.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True)
-            imgs = batch[5].to(device, non_blocking=True).float() / 255.0 if use_visual else None
+            imgs = batch[5].to(device, non_blocking=True).float() / 255.0 if (use_visual and not skip_vam) else None
             if hflip:
                 obs_b, fut_b, imgs = _random_hflip(obs_b, fut_b, imgs)
+            if imgs is not None:
+                imgs = _jitter_images(imgs)
 
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", enabled=(device == "cuda")):
-                logit, pred_b = model(obs_b, obs_s if use_speed else None, imgs)
+                logit, pred_b = model(obs_b, obs_s if use_speed else None, imgs, skip_vam=skip_vam)
                 loss_cls = bce(logit, y)
                 if fut_m.any():
                     loss_traj = smooth_l1(pred_b, fut_b)[fut_m].mean()
@@ -218,16 +245,20 @@ def train_model(
             scaler.step(opt)
             scaler.update()
 
-        va_p, va_ade = predict_loader(model, ld_va, device, use_visual)
+        va_p, va_ade = predict_loader(model, ld_va, device, use_visual, skip_vam=skip_vam)
         va_auc = roc_auc_score(splits["val"].label, va_p) if len(np.unique(splits["val"].label)) == 2 else 0.0
-        if ep == 1 or ep % 5 == 0:
-            print(f"  ep {ep:02d} val_auc={va_auc:.3f} ade={va_ade:.1f}px", flush=True)
+        if ep == 1 or ep % 5 == 0 or ep == warmup_ep + 1:
+            g_str = f" gate={float(torch.tanh(model.vis_gate.detach())):.3f}" if (use_visual and not skip_vam) else ""
+            print(f"  ep {ep:02d} val_auc={va_auc:.3f} ade={va_ade:.1f}px{g_str}", flush=True)
+        # Give VAM a clean patience budget once it joins after SAM warmup
+        if warmup_ep and ep == warmup_ep + 1:
+            bad = 0
         if va_auc > best_auc:
             best_auc, bad = va_auc, 0
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        else:
+        elif not skip_vam:
             bad += 1
-            if bad >= patience:
+            if bad >= eff_patience:
                 break
 
     if best_state is not None:

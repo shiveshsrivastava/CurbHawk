@@ -70,9 +70,12 @@ def test_trajfusion_sam_and_vam_shapes_and_grads():
     (logit.sum() + pred_b.sum()).backward()
 
     m_vis = TrajFusionNet(obs_len=16, pred_len=30, use_speed=False, use_visual=True, rich_motion=True)
+    logit_skip, _ = m_vis(obs, skip_vam=True)
+    assert logit_skip.shape == (4,)
     logit_v, pred_bv = m_vis(obs, imgs=imgs)
     assert logit_v.shape == (4,) and pred_bv.shape == (4, 30, 4)
     (logit_v.sum() + pred_bv.sum()).backward()
+    assert m_vis.vis_gate.grad is not None
 
 
 def test_motion_features_shape():

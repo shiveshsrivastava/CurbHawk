@@ -40,11 +40,12 @@ Large raw assets are symlinked from the original project (no disk duplication, a
 3. **`src/pcp/model.py` (TrajFusionNet-inspired)**
    - **`TrajPredictor`**: Lightweight 1-layer Transformer encoder + MLP head that predicts `pred_len=30` cumulative per-step future box offsets (`cumsum(step_delta * 0.05)`) from `obs_len=16` observed boxes (+ optional speed).
    - **`SequenceAttentionModule` (SAM)**: 2-layer Transformer encoder over `[observed + predicted]` trajectory sequence with positional & observed/predicted segment embeddings + attention pooling.
-   - **`VisualAttentionModule` (VAM, enabled via `--visual`)**: Compact Visual Attention Network (`LKABlock` with `GroupNorm` + `Dropout2d`) over `64x64` GPU-cropped local pedestrian+curb ROIs (`crop_ped_context`) overlaid with observed (green) and predicted (red) boxes, fused via a zero-initialized residual gate (`z_sam + tanh(vis_gate) * z_vam`).
+   - **`VisualAttentionModule` (VAM, enabled via `--visual`)**: Frozen ImageNet `ResNet18` (`conv1..layer3`, always `.eval()`) over `96x96` GPU-cropped local pedestrian+curb ROIs (`crop_ped_context`) concatenated with `6x6` spatial coverage maps (`traj_heatmaps`) of observed and predicted boxes, fused via `LKABlock` + `AttnPool` and added via a zero-initialized residual gate (`z_sam + tanh(vis_gate) * z_vam`).
    - **`TrajFusionNet`**: Fuses SAM (and gated VAM when enabled) into a crossing logit + predicted future boxes.
 
 4. **`src/pcp/train.py`**
-   - Unified AMP-accelerated training & evaluation loop (`BCEWithLogitsLoss` + `5.0 * SmoothL1` trajectory loss, `CosineAnnealingLR`, random horizontal flip `_random_hflip` on boxes & images, `num_workers=0` and `uint8` image batches to stay low-RAM on 14 GiB hosts).
+   - Unified AMP-accelerated training & evaluation loop (`BCEWithLogitsLoss` + `5.0 * SmoothL1` trajectory loss + `2.0` acceleration smoothness regularization, random horizontal flip `_random_hflip`, GPU photometric jitter `_jitter_images` for `--visual`, `num_workers=0` and `uint8` image batches to stay low-RAM on 14 GiB hosts).
+   - For `--visual`, trains with a 5-epoch SAM-only warmup (`skip_vam=True`) and separate VAM regularization (`lr * 0.3`, `weight_decay=1e-2`, `Dropout(0.4)`).
    - Blocks `--speed` when `jaad` is included so real/fake speeds are never mixed; tunes both `thr` (`--fbeta`, default `1.0`) and `thr_f05` (`beta=0.5`) on `val`.
    - Saves self-contained checkpoints (`checkpoints/<name>.pt` with `state_dict`, `cfg`, `speed_mean`, `speed_std`, `thr`, `thr_f05`) and JSON metrics (`results/<name>.json`).
 
@@ -71,23 +72,23 @@ Large raw assets are symlinked from the original project (no disk duplication, a
     - `test_pie`: `AUC = 0.888`, `F1 = 0.783`, `P = 0.758`, `R = 0.810`, `Acc = 0.797`, `ADE = 37.6 px`
     - `test_jaad`: `AUC = 0.923`, `F1 = 0.831`, `P = 0.744`, `R = 0.941`, `Acc = 0.812`, `ADE = 42.9 px`
     - `test_jaad_beh`: `AUC = 0.812`, `F1 = 0.912`, `P = 0.884`, `R = 0.941`, `Acc = 0.844`, `ADE = 42.6 px`
-  - **Horizon SAM+VAM (`trajfusion_pie_jaad_horizon_vis`, 64x64 local-crop + gated residual, 425.4s):**
-    - `val_auc = 0.908`, `thr = 0.34`, `thr_f05 = 0.64`, `val_ade = 100.5 px`
-    - `test_pie`: `AUC = 0.872`, `F1 = 0.769`, `P = 0.756`, `R = 0.783`, `ADE = 98.6 px`
-    - `test_jaad`: `AUC = 0.904`, `F1 = 0.809`, `P = 0.732`, `R = 0.905`, `ADE = 107.5 px`
-    - `test_jaad_beh`: `AUC = 0.771`, `F1 = 0.897`, `P = 0.889`, `R = 0.905`, `ADE = 118.2 px`
+  - **Horizon SAM+VAM (`trajfusion_pie_jaad_horizon_vis`, frozen ResNet18 + 6x6 traj coverage + 5-ep SAM warmup, 1024s):**
+    - `val_auc = 0.926`, `thr = 0.10`, `thr_f05 = 0.66`, `val_ade = 30.2 px`
+    - `test_pie`: `AUC = 0.891`, `F1 = 0.785`, `P = 0.783`, `R = 0.787`, `Acc = 0.805`, `ADE = 29.5 px`
+    - `test_jaad`: `AUC = 0.935`, `F1 = 0.843`, `P = 0.782`, `R = 0.915`, `Acc = 0.833`, `ADE = 36.3 px`
+    - `test_jaad_beh`: `AUC = 0.833`, `F1 = 0.907`, `P = 0.900`, `R = 0.915`, `Acc = 0.839`, `ADE = 41.6 px`
   - **PIE-only Horizon (`--datasets pie`, pre-14D): no speed vs `--speed` (OBD):**
     - Without speed (`trajfusion_pie_horizon`): `test_pie AUC = 0.891`, `F1 = 0.786` (`test_jaad AUC = 0.869`)
     - With OBD speed (`trajfusion_pie_horizon_spd`): `test_pie AUC = 0.904`, `F1 = 0.800` (`test_jaad AUC = 0.857`)
-- **Video Inference (`pcp.infer` with `trajfusion_pie_jaad_horizon.pt --ema 0.35 --f05`):**
-  - External NYC sidewalk (`nyc_downtown_1080p.webm`, 30s): **`10.7%`** flagged (down from `26.4%` baseline v2 and `50.1% / 70.7%` in v1)
-  - PIE held-out (`set03/video_0015.mp4`, 30s): **`30.0%`** flagged (down from `80.1%` at `thr=0.32`)
-  - JAAD straight (`jaad/video_0251.mp4`, 7s): **`14.7%`** flagged (down from `40.1%`)
-  - JAAD ego-turning (`jaad/video_0223.mp4`, 14s): **`26.6%`** flagged (down from `94.5%`)
+- **Video Inference (`pcp.infer` with `--ema 0.35 --f05`):**
+  - External NYC sidewalk (`nyc_downtown_1080p.webm`, 30s): **`10.7%`** SAM (`thr=0.48`) / **`16.3%`** VAM (`thr=0.66`) (down from `50.1% / 70.7%` in v1)
+  - PIE held-out (`set03/video_0015.mp4`, 30s): **`30.0%`** SAM / **`42.1%`** VAM (down from `80.1%` at `thr=0.32`)
+  - JAAD straight (`jaad/video_0251.mp4`, 7s): **`14.7%`** SAM / **`24.0%`** VAM (catches both `id74 0.95` and `id101 1.00`, down from `40.1%`)
+  - JAAD ego-turning (`jaad/video_0223.mp4`, 14s): **`26.6%`** SAM / **`14.2%`** VAM (curb bystanders `0.01–0.02`, down from `94.5%`)
 
 ---
 
 ## 4. Remaining Directions
 
-1. **Higher-res / pretrained VAM:** `crop_ped_context` currently crops from `180x320` JPEGs where distant pedestrians are only ~7px tall; cropping at higher resolution or using frozen pretrained features (e.g., `MobileNetV3`/`ResNet18`) could make VAM beat SAM-only.
-2. **Training-time camera-flow compensation:** Computing background optical flow `(bg_dx, bg_dy)` during preprocessing and training `SAM` on `(dcx - bg_dx)` would address ego-turn false positives at the source (inference-only flow subtraction mismatched training distribution).
+1. **Training-time camera-flow compensation:** Computing background optical flow `(bg_dx, bg_dy)` during preprocessing and training `SAM` on `(dcx - bg_dx)` would further reduce ego-turn sensitivity.
+2. **Causal box smoothing in `infer.py`:** Replace centered `k=5` window in `_smooth_boxes` with causal smoothing for strict zero-lookahead live camera streaming.

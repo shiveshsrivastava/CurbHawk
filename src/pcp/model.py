@@ -13,6 +13,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torchvision.models import ResNet18_Weights, resnet18
 
 from .features import boxes_to_motion
 
@@ -209,26 +210,55 @@ def render_gpu_overlay(
     return out
 
 
-class VisualAttentionModule(nn.Module):
-    """VAM: compact VAN/LKA encoder over trajectory-overlaid local pedestrian+curb crops."""
+def traj_heatmaps(
+    obs_c: torch.Tensor,
+    pred_c: torch.Tensor,
+    grid_hw: tuple[int, int] = (6, 6),
+) -> torch.Tensor:
+    """Compute 2-channel fractional box coverage (obs, pred) on a coarse (Hg, Wg) grid."""
+    B = obs_c.shape[0]
+    Hg, Wg = grid_hw
+    H, W = Hg * 4, Wg * 4
+    ys = torch.linspace(0.0, 1.0, H, device=obs_c.device, dtype=obs_c.dtype).view(1, 1, H, 1)
+    xs = torch.linspace(0.0, 1.0, W, device=obs_c.device, dtype=obs_c.dtype).view(1, 1, 1, W)
 
-    def __init__(self, d_model: int = 64):
+    def _cov(boxes: torch.Tensor) -> torch.Tensor:
+        step = max(1, boxes.shape[1] // 6)
+        b = boxes[:, ::step, :].clamp(0.0, 1.0)
+        x1, y1, x2, y2 = [b[..., i].view(B, -1, 1, 1) for i in range(4)]
+        inside = ((xs >= x1) & (xs <= x2) & (ys >= y1) & (ys <= y2)).any(dim=1, keepdim=True).to(obs_c.dtype)
+        return F.avg_pool2d(inside, kernel_size=4, stride=4)
+
+    return torch.cat([_cov(obs_c), _cov(pred_c)], dim=1)
+
+
+class VisualAttentionModule(nn.Module):
+    """VAM: frozen ResNet18 semantic features + trajectory spatial coverage + LKA spatial attention."""
+
+    def __init__(self, d_model: int = 64, pretrained: bool = True):
         super().__init__()
-        self.net = nn.Sequential(
-            nn.Conv2d(3, 24, 3, stride=2, padding=1),  # 64x64 -> 32x32
+        rn = resnet18(weights=ResNet18_Weights.DEFAULT if pretrained else None)
+        self.backbone = nn.Sequential(rn.conv1, rn.bn1, rn.relu, rn.maxpool, rn.layer1, rn.layer2, rn.layer3)
+        for p in self.backbone.parameters():
+            p.requires_grad_(False)
+        self.backbone.eval()
+
+        self.register_buffer("img_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
+        self.register_buffer("img_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+
+        self.proj = nn.Sequential(
+            nn.Conv2d(258, d_model, 1),
+            nn.GroupNorm(min(8, d_model), d_model),
             nn.GELU(),
-            LKABlock(24),
-            nn.Dropout2d(0.1),
-            nn.Conv2d(24, 48, 3, stride=2, padding=1),  # -> 16x16
-            nn.GELU(),
-            LKABlock(48),
-            nn.Dropout2d(0.1),
-            nn.Conv2d(48, d_model, 3, stride=2, padding=1),  # -> 8x8
-            nn.GELU(),
+            nn.Dropout2d(0.2),
             LKABlock(d_model),
-            nn.AdaptiveAvgPool2d(1),
-            nn.Flatten(),
         )
+        self.pool = AttnPool(d_model)
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        self.backbone.eval()  # Keep ImageNet BatchNorm stats frozen
+        return self
 
     def forward(
         self,
@@ -236,9 +266,13 @@ class VisualAttentionModule(nn.Module):
         obs_boxes_norm: torch.Tensor,
         pred_boxes_norm: torch.Tensor,
     ) -> torch.Tensor:
-        crops, obs_c, pred_c = crop_ped_context(imgs, obs_boxes_norm, pred_boxes_norm)
-        overlaid = render_gpu_overlay(crops, obs_c, pred_c)
-        return self.net(overlaid)
+        crops, obs_c, pred_c = crop_ped_context(imgs, obs_boxes_norm, pred_boxes_norm, crop_hw=(96, 96))
+        crops_norm = (crops - self.img_mean) / self.img_std
+        with torch.no_grad():
+            feat = self.backbone(crops_norm)  # (B, 256, 6, 6)
+        cov = traj_heatmaps(obs_c, pred_c, grid_hw=feat.shape[-2:])  # (B, 2, 6, 6)
+        h = self.proj(torch.cat([feat, cov], dim=1))  # (B, d_model, 6, 6)
+        return self.pool(h.flatten(2).transpose(1, 2))
 
 
 class TrajFusionNet(nn.Module):
@@ -250,6 +284,7 @@ class TrajFusionNet(nn.Module):
         use_speed: bool = False,
         use_visual: bool = False,
         rich_motion: bool = False,
+        pretrained_vis: bool = True,
         dropout: float = 0.2,
     ):
         super().__init__()
@@ -261,9 +296,9 @@ class TrajFusionNet(nn.Module):
 
         self.traj_pred = TrajPredictor(obs_len, pred_len, d_model=d_model, use_speed=use_speed, rich_motion=rich_motion)
         self.sam = SequenceAttentionModule(obs_len, pred_len, d_model=d_model, use_speed=use_speed, rich_motion=rich_motion)
-        self.vam = VisualAttentionModule(d_model=d_model) if use_visual else None
+        self.vam = VisualAttentionModule(d_model=d_model, pretrained=pretrained_vis) if use_visual else None
         self.vis_norm = nn.LayerNorm(d_model) if use_visual else None
-        self.vis_drop = nn.Dropout(0.3) if use_visual else None
+        self.vis_drop = nn.Dropout(0.4) if use_visual else None
         self.vis_gate = nn.Parameter(torch.zeros(1)) if use_visual else None
         self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(d_model, 1))
 
@@ -272,10 +307,11 @@ class TrajFusionNet(nn.Module):
         obs_boxes_norm: torch.Tensor,
         obs_speed_norm: torch.Tensor | None = None,
         imgs: torch.Tensor | None = None,
+        skip_vam: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         pred_boxes_norm = self.traj_pred(obs_boxes_norm, obs_speed_norm)
         z_sam = self.sam(obs_boxes_norm, pred_boxes_norm, obs_speed_norm)
-        if self.vam is not None:
+        if self.vam is not None and not skip_vam:
             if imgs is None:
                 raise ValueError("VisualAttentionModule enabled, but imgs=None")
             z_vam = self.vis_drop(self.vis_norm(self.vam(imgs, obs_boxes_norm, pred_boxes_norm)))

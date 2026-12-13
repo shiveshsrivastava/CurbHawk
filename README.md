@@ -3,7 +3,7 @@
 Clean, lightweight rebuild inspired by **TrajFusionNet** ([arXiv:2508.19866](https://arxiv.org/abs/2508.19866)):
 
 - **TrajPredictor + SAM (Sequence Attention Module):** Predicts future 30-frame bounding-box offsets from 16 observed frames, then encodes `[observed + predicted]` trajectories with 14-D scale-invariant & smoothed motion features (`cx, cy, w, h, dcx, dcy, dw, dh, w/h, dcx/h, dcy/h, dh/h, Δcx_4/h, Δcy_4/h`) and optional PIE OBD speed.
-- **VAM (Visual Attention Module, optional `--visual`):** Compact Visual Attention Network (`LKABlock` with `GroupNorm`) over `64x64` GPU-cropped local pedestrian+curb ROIs overlaid with observed (green) and predicted (red) boxes, fused via a gated residual over `z_sam`.
+- **VAM (Visual Attention Module, optional `--visual`):** Frozen ImageNet `ResNet18` (`conv1..layer3`) over `96x96` GPU-cropped local pedestrian+curb ROIs fused with exact `6x6` spatial coverage maps of observed/predicted boxes via `LKABlock` + `AttnPool`, added via a zero-initialized residual gate after a 5-epoch SAM warmup.
 - **Honest data & splits:**
   - Strict `PIE_SPLITS` (`set03` held out) and `JAAD default` splits.
   - Fixes JAAD crossers missing `crossing_point` using their first annotated `cross == "crossing"` frame.
@@ -19,10 +19,10 @@ PYTHONPATH=src .venv-track/bin/python tests/test_pipeline.py
 # Fast SAM-only benchmark (PIE + JAAD, TTE 30-60)
 PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --sampling tte
 
-# Live-video horizon SAM model (recommended: ~80s train, 0.921 val AUC)
+# Live-video horizon SAM model (~55s train, 0.918 val AUC)
 PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --sampling horizon
 
-# Live-video horizon model with local-crop gated VAM
+# Live-video horizon model with frozen ResNet18 VAM (best overall: 0.926 val AUC, 29.5-41.6px ADE)
 PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --sampling horizon --visual
 
 # PIE-only with real OBD speed
