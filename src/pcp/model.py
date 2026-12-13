@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from torch import nn
 from torchvision.models import ResNet18_Weights, resnet18
 
-from .features import boxes_to_motion
+from .features import boxes_to_motion, ego_context_features
 
 
 class AttnPool(nn.Module):
@@ -38,12 +38,14 @@ class TrajPredictor(nn.Module):
         d_model: int = 64,
         use_speed: bool = False,
         rich_motion: bool = False,
+        use_context: bool = False,
     ):
         super().__init__()
         self.pred_len = pred_len
         self.rich_motion = rich_motion
+        self.use_context = use_context
         motion_dim = 14 if rich_motion else 8
-        in_dim = motion_dim + (1 if use_speed else 0)
+        in_dim = motion_dim + (1 if use_speed else 0) + (7 if use_context else 0)
         self.in_proj = nn.Linear(in_dim, d_model)
         self.pos = nn.Parameter(torch.randn(1, obs_len, d_model) * 0.02)
         enc_layer = nn.TransformerEncoderLayer(
@@ -58,10 +60,20 @@ class TrajPredictor(nn.Module):
             nn.Linear(128, pred_len * 4),
         )
 
-    def forward(self, obs_boxes_norm: torch.Tensor, obs_speed_norm: torch.Tensor | None = None) -> torch.Tensor:
+    def forward(
+        self,
+        obs_boxes_norm: torch.Tensor,
+        obs_speed_norm: torch.Tensor | None = None,
+        obs_flow: torch.Tensor | None = None,
+        obs_nbr: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         x = boxes_to_motion(obs_boxes_norm, rich=self.rich_motion)
         if obs_speed_norm is not None:
             x = torch.cat([x, obs_speed_norm], dim=-1)
+        if self.use_context:
+            fl = obs_flow if obs_flow is not None else torch.zeros(*obs_boxes_norm.shape[:2], 2, device=x.device, dtype=x.dtype)
+            nb = obs_nbr if obs_nbr is not None else torch.zeros(*obs_boxes_norm.shape[:2], 3, device=x.device, dtype=x.dtype)
+            x = torch.cat([x, ego_context_features(obs_boxes_norm, fl, nb)], dim=-1)
         h = self.enc(self.in_proj(x) + self.pos[:, : x.shape[1]])
         step_delta = self.head(self.pool(h)).view(x.shape[0], self.pred_len, 4) * 0.05
         return obs_boxes_norm[:, -1:, :] + torch.cumsum(step_delta, dim=1)
@@ -77,12 +89,14 @@ class SequenceAttentionModule(nn.Module):
         d_model: int = 64,
         use_speed: bool = False,
         rich_motion: bool = False,
+        use_context: bool = False,
     ):
         super().__init__()
         self.use_speed = use_speed
         self.rich_motion = rich_motion
+        self.use_context = use_context
         motion_dim = 14 if rich_motion else 8
-        in_dim = motion_dim + (1 if use_speed else 0)
+        in_dim = motion_dim + (1 if use_speed else 0) + (7 if use_context else 0)
         total_len = obs_len + pred_len
         self.in_proj = nn.Linear(in_dim, d_model)
         self.pos_emb = nn.Parameter(torch.randn(1, total_len, d_model) * 0.02)
@@ -99,6 +113,8 @@ class SequenceAttentionModule(nn.Module):
         obs_boxes_norm: torch.Tensor,
         pred_boxes_norm: torch.Tensor,
         obs_speed_norm: torch.Tensor | None = None,
+        obs_flow: torch.Tensor | None = None,
+        obs_nbr: torch.Tensor | None = None,
     ) -> torch.Tensor:
         B, L, _ = obs_boxes_norm.shape
         P = pred_boxes_norm.shape[1]
@@ -111,6 +127,12 @@ class SequenceAttentionModule(nn.Module):
                 last_sp = obs_speed_norm[:, -1:, :].expand(B, P, 1)
                 sp = torch.cat([obs_speed_norm, last_sp], dim=1)
             feats = torch.cat([feats, sp], dim=-1)
+        if self.use_context:
+            fl_obs = obs_flow if obs_flow is not None else torch.zeros(B, L, 2, device=seq.device, dtype=seq.dtype)
+            nb_obs = obs_nbr if obs_nbr is not None else torch.zeros(B, L, 3, device=seq.device, dtype=seq.dtype)
+            fl = torch.cat([fl_obs, fl_obs[:, -1:, :].expand(B, P, 2)], dim=1)
+            nb = torch.cat([nb_obs, nb_obs[:, -1:, :].expand(B, P, 3)], dim=1)
+            feats = torch.cat([feats, ego_context_features(seq, fl, nb)], dim=-1)
 
         seg_ids = torch.cat([
             torch.zeros(L, dtype=torch.long, device=seq.device),
@@ -284,6 +306,7 @@ class TrajFusionNet(nn.Module):
         use_speed: bool = False,
         use_visual: bool = False,
         rich_motion: bool = False,
+        use_context: bool = False,
         pretrained_vis: bool = True,
         dropout: float = 0.2,
     ):
@@ -293,9 +316,16 @@ class TrajFusionNet(nn.Module):
         self.use_speed = use_speed
         self.use_visual = use_visual
         self.rich_motion = rich_motion
+        self.use_context = use_context
 
-        self.traj_pred = TrajPredictor(obs_len, pred_len, d_model=d_model, use_speed=use_speed, rich_motion=rich_motion)
-        self.sam = SequenceAttentionModule(obs_len, pred_len, d_model=d_model, use_speed=use_speed, rich_motion=rich_motion)
+        self.traj_pred = TrajPredictor(
+            obs_len, pred_len, d_model=d_model, use_speed=use_speed,
+            rich_motion=rich_motion, use_context=False,
+        )
+        self.sam = SequenceAttentionModule(
+            obs_len, pred_len, d_model=d_model, use_speed=use_speed,
+            rich_motion=rich_motion, use_context=use_context,
+        )
         self.vam = VisualAttentionModule(d_model=d_model, pretrained=pretrained_vis) if use_visual else None
         self.vis_norm = nn.LayerNorm(d_model) if use_visual else None
         self.vis_drop = nn.Dropout(0.4) if use_visual else None
@@ -308,9 +338,11 @@ class TrajFusionNet(nn.Module):
         obs_speed_norm: torch.Tensor | None = None,
         imgs: torch.Tensor | None = None,
         skip_vam: bool = False,
+        obs_flow: torch.Tensor | None = None,
+        obs_nbr: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         pred_boxes_norm = self.traj_pred(obs_boxes_norm, obs_speed_norm)
-        z_sam = self.sam(obs_boxes_norm, pred_boxes_norm, obs_speed_norm)
+        z_sam = self.sam(obs_boxes_norm, pred_boxes_norm, obs_speed_norm, obs_flow, obs_nbr)
         if self.vam is not None and not skip_vam:
             if imgs is None:
                 raise ValueError("VisualAttentionModule enabled, but imgs=None")

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pickle
 import xml.etree.ElementTree as ET
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -61,6 +62,8 @@ class SampleBatch:
     video_key: list[str]
     video_path: list[str]
     end_frame: np.ndarray   # (N,) int32
+    obs_flow: np.ndarray | None = None  # (N, L, 2) float32 normalized bg (dx, dy)/frame
+    obs_nbr: np.ndarray | None = None   # (N, L, 3) float32 [cnt, min_dist, nbr_dx]
 
     def __len__(self) -> int:
         return len(self.label)
@@ -180,6 +183,142 @@ def load_tracks(dataset: str, cache_dir: str | Path = "data/cache") -> list[Trac
     return tracks
 
 
+def frame_bg_flow(prev_g: np.ndarray | None, img_bgr: np.ndarray) -> tuple[np.ndarray, float, float]:
+    """Compute normalized upper-frame background optical flow (dx, dy) from BGR frame."""
+    g = cv2.resize(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA)[:55]
+    dx, dy = 0.0, 0.0
+    if prev_g is not None:
+        pts = cv2.goodFeaturesToTrack(prev_g, 48, 0.02, 8)
+        if pts is not None:
+            nxt, st, _ = cv2.calcOpticalFlowPyrLK(prev_g, g, pts, None)
+            okp = st.ravel() == 1
+            if okp.any():
+                dx = float(np.median(nxt[okp, 0, 0] - pts[okp, 0, 0])) / 160.0
+                dy = float(np.median(nxt[okp, 0, 1] - pts[okp, 0, 1])) / 90.0
+    return g, dx, dy
+
+
+def _video_bg_flow(args: tuple[str, str, list[int]]) -> tuple[str, np.ndarray, np.ndarray]:
+    """Compute normalized upper-frame background optical flow (dx, dy) for requested frames."""
+    vk, vpath_str, needed = args
+    if not needed:
+        return vk, np.zeros(0, np.int32), np.zeros((0, 2), np.float32)
+    need_set = set(needed)
+    decode_set = need_set | {f - 1 for f in need_set if f > 0}
+    last = max(need_set)
+
+    cap = cv2.VideoCapture(vpath_str)
+    prev_f, prev_g = -2, None
+    out_f, out_uv = [], []
+    f = -1
+    while f < last:
+        if not cap.grab():
+            break
+        f += 1
+        if f not in decode_set:
+            continue
+        ok, img = cap.retrieve()
+        if not ok:
+            continue
+        g, dx, dy = frame_bg_flow(prev_g if f == prev_f + 1 else None, img)
+        if f in need_set:
+            out_f.append(f)
+            out_uv.append((dx, dy))
+        prev_f, prev_g = f, g
+    cap.release()
+    return vk, np.asarray(out_f, np.int32), np.asarray(out_uv, np.float32).reshape(-1, 2)
+
+
+def load_bg_flow(
+    tracks: list[Track],
+    video_root: str | Path = "data/video",
+    cache_path: str | Path = "data/cache/bg_flow_v2.pkl",
+    workers: int = 4,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Load or compute cached per-frame background optical flow for all track frames."""
+    cache = Path(cache_path)
+    if cache.exists():
+        return pickle.loads(cache.read_bytes())
+
+    by_v: dict[str, tuple[str, set[int]]] = {}
+    for t in tracks:
+        _, s = by_v.setdefault(t.video_key, (str(Path(video_root) / t.video_path), set()))
+        s.update(t.frames.tolist())
+    jobs = [(vk, vp, sorted(fs)) for vk, (vp, fs) in sorted(by_v.items()) if Path(vp).exists()]
+    flow_map: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    if workers > 1 and len(jobs) > 1:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            for vk, fr, uv in ex.map(_video_bg_flow, jobs):
+                flow_map[vk] = (fr, uv)
+    else:
+        for job in jobs:
+            vk, fr, uv = _video_bg_flow(job)
+            flow_map[vk] = (fr, uv)
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache.write_bytes(pickle.dumps(flow_map))
+    return flow_map
+
+
+def _build_neighbor_lookup(
+    tracks: list[Track],
+    img_wh: tuple[int, int] = (IMG_W, IMG_H),
+) -> dict[tuple[str, int], list[tuple[str, float, float, float, float]]]:
+    """Map (video_key, frame) -> list of (ped_id, cx_norm, cy_norm, h_norm, dcx_per_h)."""
+    w, h_img = img_wh
+    by_vf: dict[tuple[str, int], list[tuple[str, float, float, float, float]]] = {}
+    for t in tracks:
+        b = t.boxes
+        cx = 0.5 * (b[:, 0] + b[:, 2]) / w
+        cy = 0.5 * (b[:, 1] + b[:, 3]) / h_img
+        h = np.maximum((b[:, 3] - b[:, 1]) / h_img, 1e-3)
+        dcx = np.zeros_like(cx)
+        if len(cx) > 1:
+            dt = np.maximum(np.diff(t.frames), 1)
+            dcx[1:] = np.diff(cx) / (dt * h[1:])
+            dcx[0] = dcx[1]
+        for i, fr in enumerate(t.frames.tolist()):
+            by_vf.setdefault((t.video_key, fr), []).append((t.ped_id, float(cx[i]), float(cy[i]), float(h[i]), float(dcx[i])))
+    return by_vf
+
+
+def _track_neighbor_features(
+    t: Track,
+    by_vf: dict[tuple[str, int], list[tuple[str, float, float, float, float]]],
+    img_wh: tuple[int, int] = (IMG_W, IMG_H),
+) -> np.ndarray:
+    """Per-frame (T, 3) neighbor summary: [group_density, min_dist_norm, group_dx_norm]."""
+    w, h_img = img_wh
+    T = len(t.frames)
+    out = np.zeros((T, 3), dtype=np.float32)
+    out[:, 1] = 1.0  # max distance when alone
+    b = t.boxes
+    cx = 0.5 * (b[:, 0] + b[:, 2]) / w
+    cy = 0.5 * (b[:, 1] + b[:, 3]) / h_img
+    h = np.maximum((b[:, 3] - b[:, 1]) / h_img, 1e-3)
+    for i, fr in enumerate(t.frames.tolist()):
+        peers = by_vf.get((t.video_key, fr))
+        if not peers or len(peers) <= 1:
+            continue
+        hi = float(h[i])
+        cxi, cyi = float(cx[i]), float(cy[i])
+        dists, dxs = [], []
+        cnt = 0
+        for pid, px, py, _, pdx in peers:
+            if pid == t.ped_id:
+                continue
+            d = float(np.hypot(px - cxi, py - cyi)) / hi
+            dists.append(d)
+            if d <= 3.5:
+                cnt += 1
+                dxs.append(pdx)
+        if dists:
+            out[i, 0] = min(cnt, 5) / 5.0
+            out[i, 1] = min(min(dists), 5.0) / 5.0
+            if dxs:
+                out[i, 2] = float(np.tanh(np.mean(dxs) * 4.0))
+    return out
+
+
 def _contiguous_runs(frames: np.ndarray) -> list[tuple[int, int]]:
     """Return [start_idx, end_idx_inclusive] slices of consecutive frame numbers."""
     if len(frames) == 0:
@@ -201,14 +340,27 @@ def build_samples(
     pos_stride: int = 4,
     neg_stride: int = 12,
     min_height: float = 20.0,
+    bg_flow: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
+    context_tracks: list[Track] | None = None,
 ) -> SampleBatch:
     """Slice fixed-length observation windows + optional future boxes from tracks."""
-    obs_b, fut_b, fut_m, obs_s = [], [], [], []
+    obs_b, fut_b, fut_m, obs_s, obs_fl, obs_nb = [], [], [], [], [], []
     labels, ttes, occs, vkeys, vpaths, end_frs = [], [], [], [], [], []
+    by_vf = _build_neighbor_lookup(context_tracks if context_tracks is not None else tracks)
+    flow_lookup = (
+        {vk: dict(zip(fr.tolist(), uv)) for vk, (fr, uv) in bg_flow.items()}
+        if bg_flow is not None else None
+    )
 
     for t in tracks:
         f_to_i = {int(f): idx for idx, f in enumerate(t.frames)}
         spd = t.speed_obd if t.speed_obd is not None else np.zeros(len(t.frames), dtype=np.float32)
+        nbr_t = _track_neighbor_features(t, by_vf)
+        if flow_lookup is not None:
+            fmap = flow_lookup.get(t.video_key, {})
+            fl_t = np.asarray([fmap.get(int(fr), (0.0, 0.0)) for fr in t.frames], dtype=np.float32)
+        else:
+            fl_t = np.zeros((len(t.frames), 2), dtype=np.float32)
 
         if sampling == "tte":
             ev = t.event_frame if t.event_frame >= 0 else int(t.frames[-1])
@@ -257,6 +409,8 @@ def build_samples(
             fut_b.append(fb)
             fut_m.append(fm)
             obs_s.append(spd[j0 : j + 1, None])
+            obs_fl.append(fl_t[j0 : j + 1])
+            obs_nb.append(nbr_t[j0 : j + 1])
             labels.append(y)
             ttes.append(d)
             occs.append(int(t.occlusion[j0 : j + 1].max()))
@@ -277,6 +431,8 @@ def build_samples(
             video_key=[],
             video_path=[],
             end_frame=np.zeros(0, np.int32),
+            obs_flow=np.zeros((0, obs_len, 2), np.float32),
+            obs_nbr=np.zeros((0, obs_len, 3), np.float32),
         )
     return SampleBatch(
         obs_boxes=np.stack(obs_b),
@@ -289,6 +445,8 @@ def build_samples(
         video_key=vkeys,
         video_path=vpaths,
         end_frame=np.asarray(end_frs, dtype=np.int32),
+        obs_flow=np.stack(obs_fl),
+        obs_nbr=np.stack(obs_nb),
     )
 
 

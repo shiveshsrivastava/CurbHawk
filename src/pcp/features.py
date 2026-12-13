@@ -40,3 +40,28 @@ def boxes_to_motion(boxes_norm: torch.Tensor, rich: bool = False) -> torch.Tenso
         c_smooth[:, 0] = c_smooth[:, 1]
     c_smooth = torch.tanh(c_smooth * 4.0) * 0.25
     return torch.cat([base, aspect, vel_norm, c_smooth], dim=-1)
+
+
+def ego_context_features(
+    boxes_norm: torch.Tensor,
+    flow: torch.Tensor,
+    nbr: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """(B, T, 4) boxes + (B, T, 2) bg flow + optional (B, T, 3) neighbors -> (B, T, 4 or 7)."""
+    cx = 0.5 * (boxes_norm[..., 0] + boxes_norm[..., 2])
+    cy = 0.5 * (boxes_norm[..., 1] + boxes_norm[..., 3])
+    h = (boxes_norm[..., 3] - boxes_norm[..., 1]).clamp_min(1e-4)
+    dcx = torch.zeros_like(cx)
+    dcy = torch.zeros_like(cy)
+    if boxes_norm.shape[1] > 1:
+        dcx[:, 1:] = cx[:, 1:] - cx[:, :-1]
+        dcy[:, 1:] = cy[:, 1:] - cy[:, :-1]
+        dcx[:, 0], dcy[:, 0] = dcx[:, 1], dcy[:, 1]
+    # Ego-compensated velocity normalized by pedestrian height
+    ec_dx = torch.tanh(((dcx - flow[..., 0]) / h) * 2.0) * 0.25
+    ec_dy = torch.tanh(((dcy - flow[..., 1]) / h) * 2.0) * 0.25
+    bg_s = torch.tanh(flow * 20.0) * 0.25
+    out = torch.cat([ec_dx.unsqueeze(-1), ec_dy.unsqueeze(-1), bg_s], dim=-1)
+    if nbr is not None:
+        out = torch.cat([out, nbr], dim=-1)
+    return out

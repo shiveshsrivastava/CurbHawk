@@ -2,10 +2,10 @@ import numpy as np
 import torch
 
 from pcp.dataset import Track, build_samples
-from pcp.features import boxes_to_motion, normalize_boxes
+from pcp.features import boxes_to_motion, ego_context_features, normalize_boxes
 from pcp.infer import _resolve_threshold, _smooth_probs
 from pcp.model import TrajFusionNet
-from pcp.train import _random_hflip, train_model
+from pcp.train import _calibrate_logits, _random_hflip, train_model
 
 
 def _make_track(n=120, crossing=1, event_frame=90, gap_at=None, cross_start=None):
@@ -69,10 +69,12 @@ def test_trajfusion_sam_and_vam_shapes_and_grads():
     assert logit.shape == (4,) and pred_b.shape == (4, 30, 4)
     (logit.sum() + pred_b.sum()).backward()
 
-    m_vis = TrajFusionNet(obs_len=16, pred_len=30, use_speed=False, use_visual=True, rich_motion=True)
-    logit_skip, _ = m_vis(obs, skip_vam=True)
+    m_vis = TrajFusionNet(obs_len=16, pred_len=30, use_speed=False, use_visual=True, rich_motion=True, use_context=True)
+    fl = torch.randn(4, 16, 2) * 0.01
+    nb = torch.rand(4, 16, 3)
+    logit_skip, _ = m_vis(obs, skip_vam=True, obs_flow=fl, obs_nbr=nb)
     assert logit_skip.shape == (4,)
-    logit_v, pred_bv = m_vis(obs, imgs=imgs)
+    logit_v, pred_bv = m_vis(obs, imgs=imgs, obs_flow=fl, obs_nbr=nb)
     assert logit_v.shape == (4,) and pred_bv.shape == (4, 30, 4)
     (logit_v.sum() + pred_bv.sum()).backward()
     assert m_vis.vis_gate.grad is not None
@@ -82,6 +84,16 @@ def test_motion_features_shape():
     b = torch.rand(3, 16, 4)
     assert boxes_to_motion(b).shape == (3, 16, 8)
     assert boxes_to_motion(b, rich=True).shape == (3, 16, 14)
+    fl = torch.zeros(3, 16, 2)
+    nb = torch.zeros(3, 16, 3)
+    assert ego_context_features(b, fl, nb).shape == (3, 16, 7)
+
+
+def test_calibrate_logits_returns_valid_params():
+    logits = np.array([-3.0, -2.0, 2.0, 3.0], dtype=np.float32)
+    y = np.array([0.0, 0.0, 1.0, 1.0], dtype=np.float32)
+    t, b = _calibrate_logits(logits, y)
+    assert 0.3 <= t <= 5.0 and -2.0 <= b <= 2.0
 
 
 def test_train_checkpoint_roundtrip():
@@ -108,7 +120,7 @@ def test_random_hflip_mirrors_boxes_and_images():
     # Run enough times to observe both flipped and unflipped or force seed where flip=True
     for s in range(10):
         torch.manual_seed(s)
-        fo, ff, fi = _random_hflip(obs, fut, imgs)
+        fo, ff, fi, _, _ = _random_hflip(obs, fut, imgs)
         if not torch.allclose(fo, obs):
             assert torch.allclose(fo[0, :, 0], torch.full((16,), 0.7))
             assert torch.allclose(fo[0, :, 2], torch.full((16,), 0.9))

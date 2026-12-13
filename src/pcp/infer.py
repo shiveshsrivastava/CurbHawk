@@ -21,6 +21,7 @@ import numpy as np
 import torch
 from ultralytics import YOLO
 
+from .dataset import Track, _build_neighbor_lookup, _track_neighbor_features, frame_bg_flow
 from .features import normalize_boxes
 from .model import TrajFusionNet
 
@@ -40,18 +41,24 @@ def _track_people(video: Path, start_f: int, n_frames: int, detector: str, conf:
     cap = cv2.VideoCapture(str(video))
     cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
     tracks = defaultdict(lambda: ([], []))
+    flow_by_frame: dict[int, tuple[float, float]] = {}
+    prev_g = None
     for i in range(n_frames):
         ok, img = cap.read()
         if not ok:
             break
+        f = start_f + i
+        prev_g, dx, dy = frame_bg_flow(prev_g, img)
+        flow_by_frame[f] = (dx, dy)
         res = det.track(img, persist=True, classes=[0], conf=conf, tracker="bytetrack.yaml", verbose=False)[0]
         if res.boxes.id is None:
             continue
         for tid, box in zip(res.boxes.id.int().tolist(), res.boxes.xyxy.cpu().numpy()):
-            tracks[tid][0].append(start_f + i)
+            tracks[tid][0].append(f)
             tracks[tid][1].append(box)
     cap.release()
-    return {k: (np.asarray(fr, np.int32), np.asarray(bx, np.float32)) for k, (fr, bx) in tracks.items()}
+    tr = {k: (np.asarray(fr, np.int32), np.asarray(bx, np.float32)) for k, (fr, bx) in tracks.items()}
+    return tr, flow_by_frame
 
 
 def _smooth_probs(keys: list[tuple[int, int]], raw_probs: np.ndarray, alpha: float = 0.35) -> dict[tuple[int, int], float]:
@@ -112,19 +119,37 @@ def run_inference(
 
     start_f = int(start_s * fps)
     n_frames = int(seconds * fps)
-    tracks = _track_people(video, start_f, n_frames, detector, conf)
+    tracks, flow_by_frame = _track_people(video, start_f, n_frames, detector, conf)
 
     smoothed = {tid: (fr, _smooth_boxes(bx, 5)) for tid, (fr, bx) in tracks.items()}
-    keys, win_boxes = [], []
+    use_ctx = bool(cfg.get("use_context", False))
+    nbr_by_tid: dict[int, np.ndarray] = {}
+    if use_ctx and smoothed:
+        tmp_tracks = {
+            tid: Track("infer", "test", "vid", "", str(tid), fr, sb,
+                       np.zeros(len(fr), np.int8), -1, -1, np.zeros(len(fr), np.int8))
+            for tid, (fr, sb) in smoothed.items()
+        }
+        by_vf = _build_neighbor_lookup(list(tmp_tracks.values()), img_wh=(W, H))
+        nbr_by_tid = {tid: _track_neighbor_features(tr, by_vf, img_wh=(W, H)) for tid, tr in tmp_tracks.items()}
+
+    keys, win_boxes, win_flows, win_nbrs = [], [], [], []
     for tid, (fr, sb) in smoothed.items():
         for j in range(obs_len - 1, len(fr)):
             if int(fr[j] - fr[j - obs_len + 1]) == obs_len - 1 and float(sb[j, 3] - sb[j, 1]) >= min_h:
                 keys.append((tid, int(fr[j])))
                 win_boxes.append(sb[j - obs_len + 1 : j + 1])
+                if use_ctx:
+                    win_flows.append([flow_by_frame.get(int(f), (0.0, 0.0)) for f in fr[j - obs_len + 1 : j + 1]])
+                    win_nbrs.append(nbr_by_tid[tid][j - obs_len + 1 : j + 1])
 
     probs, pred_paths = {}, {}
     if keys:
         obs_t = normalize_boxes(torch.from_numpy(np.stack(win_boxes)), img_w=W, img_h=H).to(device)
+        flow_t = torch.from_numpy(np.asarray(win_flows, dtype=np.float32)).to(device) if use_ctx else None
+        nbr_t = torch.from_numpy(np.asarray(win_nbrs, dtype=np.float32)).to(device) if use_ctx else None
+        cal_temp = float(ckpt.get("cal_temp", 1.0))
+        cal_bias = float(ckpt.get("cal_bias", 0.0))
         frame_imgs: dict[int, torch.Tensor] = {}
         if cfg["use_visual"]:
             need_frames = {f for _, f in keys}
@@ -146,8 +171,10 @@ def run_inference(
                 torch.stack([frame_imgs[f] for _, f in keys[i : i + 256]]).to(device).float() / 255.0
                 if cfg["use_visual"] else None
             )
-            logit, pb = model(obs_t[i : i + 256], None, im)
-            p_list.append(torch.sigmoid(logit).cpu().numpy())
+            fl = flow_t[i : i + 256] if flow_t is not None else None
+            nb = nbr_t[i : i + 256] if nbr_t is not None else None
+            logit, pb = model(obs_t[i : i + 256], None, im, obs_flow=fl, obs_nbr=nb)
+            p_list.append(torch.sigmoid(logit / cal_temp + cal_bias).cpu().numpy())
             f_list.append(pb.cpu().numpy())
         p_arr = np.concatenate(p_list)
         pb_arr = np.concatenate(f_list)
