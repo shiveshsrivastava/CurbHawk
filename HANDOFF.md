@@ -39,10 +39,10 @@ Large raw assets are symlinked from the original project (no disk duplication, a
    - `normalize_boxes()`, `boxes_to_motion(..., rich=True)` (14-D scale-invariant & smoothed trajectory features), and `ego_context_features()` (7-D ego-compensated flow `dcx - bg_dx`, `dcy - bg_dy`, raw flow, and crowd neighbor features).
 
 3. **`src/pcp/model.py` (TrajFusionNet-inspired)**
-   - **`TrajPredictor`**: Lightweight 1-layer Transformer encoder + MLP head that predicts `pred_len=30` cumulative per-step future box offsets (`cumsum(step_delta * 0.05)`) from `obs_len=16` observed boxes (+ optional speed).
+   - **`TrajPredictor`**: Lightweight 1-layer Transformer encoder + MLP head (`poly_traj=True`) anchored to a 6-frame smoothed constant-velocity extrapolation plus a 2-term `[t, t^2]` quadratic residual (`8` coeffs instead of `120` unconstrained offsets, preventing S-bends/hooks); preserves `poly_traj=False` compatibility.
    - **`SequenceAttentionModule` (SAM)**: 2-layer Transformer encoder over `[observed + predicted]` trajectory sequence with positional & observed/predicted segment embeddings + attention pooling.
    - **`VisualAttentionModule` (VAM, enabled via `--visual`)**: Frozen ImageNet `ResNet18` (`conv1..layer3`, always `.eval()`) over `96x96` GPU-cropped local pedestrian+curb ROIs (`crop_ped_context`) concatenated with `6x6` spatial coverage maps (`traj_heatmaps`) of observed and predicted boxes, fused via `LKABlock` + `AttnPool` and added via a zero-initialized residual gate (`z_sam + tanh(vis_gate) * z_vam`).
-   - **`TrajFusionNet`**: Fuses SAM (and gated VAM when enabled, passing `pred_boxes_norm.detach()` so visual classification doesn't perturb trajectory regression) into a crossing logit + predicted future boxes; `VisualAttentionModule` supports both raw `imgs` (`infer.py`) and precomputed `vis_feats` (`train.py`).
+   - **`TrajFusionNet`**: Fuses SAM (and gated VAM when enabled, passing `pred_boxes_norm.detach()` to both SAM and VAM so classification loss never warps trajectories) into a crossing logit + predicted future boxes; `VisualAttentionModule` supports both raw `imgs` (`infer.py`) and precomputed `vis_feats` (`train.py`).
 
 4. **`src/pcp/train.py`**
    - Unified AMP-accelerated training & evaluation loop (`BCEWithLogitsLoss` + `5.0 * SmoothL1` trajectory loss + `2.0` acceleration smoothness regularization, random horizontal flip `_random_hflip` including signed flow/neighbor channels, feature jitter for `--visual`, `num_workers=0` to stay low-RAM on 14 GiB hosts).
@@ -69,23 +69,23 @@ Large raw assets are symlinked from the original project (no disk duplication, a
     - `test_pie`: `AUC = 0.934`, `F1 = 0.785`, `P = 0.750`, `R = 0.823`, `ADE = 48.9 px`
     - `test_jaad`: `AUC = 0.820`, `F1 = 0.361`, `P = 0.254`, `R = 0.624`, `ADE = 47.1 px`
     - `test_jaad_beh`: `AUC = 0.690`, `F1 = 0.611`, `P = 0.599`, `R = 0.624`, `ADE = 51.9 px`
-  - **Horizon SAM-only (`trajfusion_pie_jaad_horizon`, 14-D + ego flow + neighbor context + cumsum + hflip + calibration, 93.5s):**
-    - `val_auc = 0.919`, `thr = 0.38`, `thr_f05 = 0.68`, `val_ade = 36.8 px`
-    - `test_pie`: `AUC = 0.906`, `F1 = 0.794`, `P = 0.826`, `R = 0.765`, `Acc = 0.821`, `ADE = 35.4 px`
-    - `test_jaad`: `AUC = 0.922`, `F1 = 0.830`, `P = 0.764`, `R = 0.910`, `Acc = 0.817`, `ADE = 42.4 px`
-    - `test_jaad_beh`: `AUC = 0.829`, `F1 = 0.905`, `P = 0.900`, `R = 0.910`, `Acc = 0.836`, `ADE = 44.9 px`
-  - **Horizon SAM+VAM (`trajfusion_pie_jaad_horizon_vis`, memmapped ResNet18 + 6x6 traj coverage + 8-ep SAM warmup + ego flow + neighbor context + calibration, 172.0s cold / ~99s warm):**
-    - `val_auc = 0.925`, `thr = 0.52`, `thr_f05 = 0.68`, `val_ade = 40.0 px`
-    - `test_pie`: `AUC = 0.904`, `F1 = 0.784`, `P = 0.840`, `R = 0.734`, `Acc = 0.817`, `ADE = 35.1 px`
-    - `test_jaad`: `AUC = 0.928`, `F1 = 0.847`, `P = 0.818`, `R = 0.878`, `Acc = 0.844`, `ADE = 45.1 px`
-    - `test_jaad_beh`: `AUC = 0.824`, `F1 = 0.895`, `P = 0.913`, `R = 0.878`, `Acc = 0.823`, `ADE = 49.7 px`
+  - **Horizon SAM-only (`trajfusion_pie_jaad_horizon`, 14-D + poly_traj + ego flow + neighbor context + hflip + calibration, 66.1s):**
+    - `val_auc = 0.911`, `thr = 0.42`, `val_ade = 13.4 px`
+    - `test_pie`: `AUC = 0.889`, `F1 = 0.786`, `P = 0.780`, `R = 0.793`, `ADE = 11.8 px`
+    - `test_jaad`: `AUC = 0.915`, `F1 = 0.826`, `P = 0.758`, `R = 0.907`, `ADE = 17.5 px`
+    - `test_jaad_beh`: `AUC = 0.773`, `F1 = 0.899`, `P = 0.891`, `R = 0.907`, `ADE = 21.8 px`
+  - **Horizon SAM+VAM (`trajfusion_pie_jaad_horizon_vis`, memmapped ResNet18 + poly_traj + 8-ep SAM warmup + ego flow + neighbor context + calibration, 140.9s):**
+    - `val_auc = 0.922`, `thr = 0.30`, `thr_f05 = 0.66`, `val_ade = 13.0 px`
+    - `test_pie`: `AUC = 0.897`, `F1 = 0.795`, `P = 0.741`, `R = 0.859`, `Acc = 0.800`, `ADE = 11.6 px`
+    - `test_jaad`: `AUC = 0.920`, `F1 = 0.812`, `P = 0.713`, `R = 0.944`, `Acc = 0.786`, `ADE = 16.9 px`
+    - `test_jaad_beh`: `AUC = 0.809`, `F1 = 0.915`, `P = 0.888`, `R = 0.944`, `Acc = 0.849`, `ADE = 21.0 px`
   - **PIE-only Horizon (`--datasets pie`, pre-14D): no speed vs `--speed` (OBD):**
     - Without speed (`trajfusion_pie_horizon`): `test_pie AUC = 0.891`, `F1 = 0.786` (`test_jaad AUC = 0.869`)
     - With OBD speed (`trajfusion_pie_horizon_spd`): `test_pie AUC = 0.904`, `F1 = 0.800` (`test_jaad AUC = 0.857`)
-- **Video Inference (`pcp.infer` with calibrated fast VAM `--ema 0.35 --f05`, `thr=0.68`):**
-  - JAAD straight (`jaad/video_0251.mp4`, 7s): **`22.2%`** flagged (`id74 0.81`, `id101 0.97`, sidewalk `0.05–0.21`)
-  - JAAD ego-turning (`jaad/video_0223.mp4`, 14s): **`13.8%`** flagged (vs. `34.0%` context SAM and `94.5%` baseline)
-  - External NYC sidewalk (`nyc_downtown_1080p.webm`, 30s): **`21.9%`** flagged (down from `50.1% / 70.7%` in v1)
+- **Video Inference (`pcp.infer` with poly_traj VAM `--ema 0.35 --f05`, `thr=0.66`):**
+  - JAAD straight (`jaad/video_0251.mp4`, 7s): **`25.0%`** flagged (`id74 0.93`, `id101 0.98`, clean straight paths)
+  - JAAD ego-turning (`jaad/video_0223.mp4`, 14s): **`19.7%`** flagged (`0.19–0.21` left curb, `0.96–0.99` crossers, zero bent lines)
+  - External NYC sidewalk (`nyc_downtown_1080p.webm`, 30s): **`21.0%`** flagged (down from `50.1% / 70.7%` in v1)
 
 ---
 

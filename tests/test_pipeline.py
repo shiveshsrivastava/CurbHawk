@@ -69,7 +69,10 @@ def test_trajfusion_sam_and_vam_shapes_and_grads():
     assert logit.shape == (4,) and pred_b.shape == (4, 30, 4)
     (logit.sum() + pred_b.sum()).backward()
 
-    m_vis = TrajFusionNet(obs_len=16, pred_len=30, use_speed=False, use_visual=True, rich_motion=True, use_context=True)
+    m_vis = TrajFusionNet(
+        obs_len=16, pred_len=30, use_speed=False, use_visual=True,
+        rich_motion=True, use_context=True, poly_traj=True,
+    )
     fl = torch.randn(4, 16, 2) * 0.01
     nb = torch.rand(4, 16, 3)
     logit_skip, _ = m_vis(obs, skip_vam=True, obs_flow=fl, obs_nbr=nb)

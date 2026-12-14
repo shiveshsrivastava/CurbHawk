@@ -289,6 +289,7 @@ def train_model(
     fbeta: float = 1.0,
     rich_motion: bool = True,
     use_context: bool = True,
+    poly_traj: bool = True,
     feat_cache: dict[str, Path] | None = None,
 ):
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -318,6 +319,7 @@ def train_model(
     model = TrajFusionNet(
         obs_len=obs_len, pred_len=pred_len, use_speed=use_speed,
         use_visual=use_visual, rich_motion=rich_motion, use_context=use_context,
+        poly_traj=poly_traj,
     ).to(device)
 
     pos_cnt = max(int(tr.label.sum()), 1)
@@ -438,7 +440,8 @@ def train_model(
         "state_dict": {k: v.cpu() for k, v in model.state_dict().items()},
         "cfg": {
             "obs_len": obs_len, "pred_len": pred_len, "use_speed": use_speed,
-            "use_visual": use_visual, "rich_motion": rich_motion, "use_context": use_context,
+            "use_visual": use_visual, "rich_motion": rich_motion,
+            "use_context": use_context, "poly_traj": poly_traj,
         },
         "speed_mean": sp_mean,
         "speed_std": sp_std,

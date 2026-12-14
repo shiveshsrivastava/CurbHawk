@@ -213,11 +213,16 @@ def run_inference(
             cv2.rectangle(frame_out, (x1, y1), (x2, y2), col, 3 if p >= thr else 2)
             cv2.putText(frame_out, f"id{tid} {p:.2f}", (x1, max(y1 - 6, 18)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2, cv2.LINE_AA)
-            # Draw predicted future path centers
+            # Draw predicted future path centers anchored at current box center
             pb = pred_paths[(tid, f)]
-            pts = [(int(0.5 * (row[0] + row[2]) * width), int(0.5 * (row[1] + row[3]) * out_h)) for row in pb[::5]]
+            pts = [(int(0.5 * (x1 + x2)), int(0.5 * (y1 + y2)))] + [
+                (int(0.5 * (pb[idx, 0] + pb[idx, 2]) * width), int(0.5 * (pb[idx, 1] + pb[idx, 3]) * out_h))
+                for idx in (4, 9, 14, 19, 24, len(pb) - 1) if idx < len(pb)
+            ]
             for p0, p1 in zip(pts[:-1], pts[1:]):
                 cv2.line(frame_out, p0, p1, col, 2)
+            if len(pts) > 1:
+                cv2.circle(frame_out, pts[-1], 4, col, -1)
         vw.write(frame_out)
     vw.release()
     cap.release()

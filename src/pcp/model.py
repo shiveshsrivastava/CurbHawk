@@ -39,11 +39,13 @@ class TrajPredictor(nn.Module):
         use_speed: bool = False,
         rich_motion: bool = False,
         use_context: bool = False,
+        poly_traj: bool = False,
     ):
         super().__init__()
         self.pred_len = pred_len
         self.rich_motion = rich_motion
         self.use_context = use_context
+        self.poly_traj = poly_traj
         motion_dim = 14 if rich_motion else 8
         in_dim = motion_dim + (1 if use_speed else 0) + (7 if use_context else 0)
         self.in_proj = nn.Linear(in_dim, d_model)
@@ -54,11 +56,16 @@ class TrajPredictor(nn.Module):
         )
         self.enc = nn.TransformerEncoder(enc_layer, num_layers=1, enable_nested_tensor=False)
         self.pool = AttnPool(d_model)
+        out_dim = 8 if poly_traj else pred_len * 4
         self.head = nn.Sequential(
             nn.Linear(d_model, 128),
             nn.GELU(),
-            nn.Linear(128, pred_len * 4),
+            nn.Linear(128, out_dim),
         )
+        if poly_traj:
+            t = torch.linspace(1.0 / pred_len, 1.0, pred_len)
+            self.register_buffer("poly_basis", torch.stack([t, t * t], dim=0))
+            self.register_buffer("step_idx", torch.arange(1, pred_len + 1, dtype=torch.float32).view(1, pred_len, 1))
 
     def forward(
         self,
@@ -75,6 +82,16 @@ class TrajPredictor(nn.Module):
             nb = obs_nbr if obs_nbr is not None else torch.zeros(*obs_boxes_norm.shape[:2], 3, device=x.device, dtype=x.dtype)
             x = torch.cat([x, ego_context_features(obs_boxes_norm, fl, nb)], dim=-1)
         h = self.enc(self.in_proj(x) + self.pos[:, : x.shape[1]])
+        if self.poly_traj:
+            L = obs_boxes_norm.shape[1]
+            if L > 1:
+                k = min(6, L - 1)
+                v_obs = (obs_boxes_norm[:, -1:, :] - obs_boxes_norm[:, -1 - k : -k, :]) / k
+            else:
+                v_obs = torch.zeros_like(obs_boxes_norm[:, -1:, :])
+            anchor = obs_boxes_norm[:, -1:, :] + v_obs * self.step_idx
+            coef = self.head(self.pool(h)).view(x.shape[0], 2, 4) * 0.15
+            return anchor + torch.einsum("bkc,kp->bpc", coef, self.poly_basis)
         step_delta = self.head(self.pool(h)).view(x.shape[0], self.pred_len, 4) * 0.05
         return obs_boxes_norm[:, -1:, :] + torch.cumsum(step_delta, dim=1)
 
@@ -339,6 +356,7 @@ class TrajFusionNet(nn.Module):
         use_visual: bool = False,
         rich_motion: bool = False,
         use_context: bool = False,
+        poly_traj: bool = False,
         pretrained_vis: bool = True,
         dropout: float = 0.2,
     ):
@@ -349,10 +367,11 @@ class TrajFusionNet(nn.Module):
         self.use_visual = use_visual
         self.rich_motion = rich_motion
         self.use_context = use_context
+        self.poly_traj = poly_traj
 
         self.traj_pred = TrajPredictor(
             obs_len, pred_len, d_model=d_model, use_speed=use_speed,
-            rich_motion=rich_motion, use_context=False,
+            rich_motion=rich_motion, use_context=False, poly_traj=poly_traj,
         )
         self.sam = SequenceAttentionModule(
             obs_len, pred_len, d_model=d_model, use_speed=use_speed,
@@ -375,7 +394,8 @@ class TrajFusionNet(nn.Module):
         vis_feats: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         pred_boxes_norm = self.traj_pred(obs_boxes_norm, obs_speed_norm)
-        z_sam = self.sam(obs_boxes_norm, pred_boxes_norm, obs_speed_norm, obs_flow, obs_nbr)
+        sam_pred = pred_boxes_norm.detach() if self.poly_traj else pred_boxes_norm
+        z_sam = self.sam(obs_boxes_norm, sam_pred, obs_speed_norm, obs_flow, obs_nbr)
         if self.vam is not None and not skip_vam:
             if vis_feats is not None:
                 v_emb = self.vam.forward_from_feats(vis_feats, obs_boxes_norm, pred_boxes_norm.detach())

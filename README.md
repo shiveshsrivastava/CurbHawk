@@ -19,10 +19,10 @@ PYTHONPATH=src .venv-track/bin/python tests/test_pipeline.py
 # Fast SAM-only benchmark (PIE + JAAD, TTE 30-60)
 PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --sampling tte
 
-# Live-video horizon SAM model (~94s train, 0.919 val AUC, 0.906 test_pie AUC)
+# Live-video horizon SAM model (~66s train, 0.911 val AUC, 11.8-21.8px ADE)
 PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --sampling horizon
 
-# Live-video horizon model with frozen ResNet18 VAM (~1.6m warm train via feat_cache; 0.925 val AUC, 0.904 test_pie, 0.928 test_jaad)
+# Live-video horizon model with frozen ResNet18 VAM (~2.3m train via feat_cache; 0.922 val AUC, 11.6-21.0px ADE)
 PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --sampling horizon --visual
 
 # PIE-only with real OBD speed
