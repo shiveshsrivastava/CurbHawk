@@ -2,6 +2,7 @@
 /checkpoints/
 /results/
 /runs/
+/export/
 /.venv-track
 /yolo*.pt
 __pycache__/

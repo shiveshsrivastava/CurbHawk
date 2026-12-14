@@ -57,14 +57,17 @@ Large raw assets are symlinked from the original project (no disk duplication, a
 6. **`src/pcp/train_det.py`**
    - Builds a strided 1-class (`person`) JAAD detection dataset (`data/det_jaad`, excluding `people` crowd frames since PIE omits ~41% of sidewalk pedestrians) and fine-tunes `yolo26n.pt` (`2.39M` params, `5.4 MB` stripped, `5.4 GFLOPs`) into `checkpoints/yolo26n_jaad.pt`, comparing precision/recall/mAP against stock `yolo26n.pt`.
 
-7. **`tests/test_pipeline.py`**
-   - 14 unit and smoke tests covering `tte` vs `horizon` sampling, frame gaps, 8-D/14-D/10-D features, SAM + ResNet18 VAM + context forward/backward shapes, `_calibrate_logits`, `_random_hflip`, `_smooth_probs`, `_resolve_threshold`, causal `_smooth_boxes`, `_frame_neighbors` parity, `_boxes_to_yolo_lines`, and `train_model` roundtrip.
+7. **`src/pcp/export_mobile.py`**
+   - Exports calibrated `TrajFusionNet` (`forward_mobile` with pre-cropped `96x96` ROIs, zero `grid_sample`) and `yolo26n_jaad` to self-contained ONNX (`export/mobile/`), verifying `< 1e-4` PyTorch vs ONNX Runtime parity and CPU latency.
+
+8. **`tests/test_pipeline.py`**
+   - 15 unit and smoke tests covering `tte` vs `horizon` sampling, frame gaps, 8-D/14-D/10-D features, SAM + ResNet18/MobileNetV3-Small VAM + `forward_mobile` parity, `_calibrate_logits`, `_random_hflip`, `_smooth_probs`, `_resolve_threshold`, causal `_smooth_boxes`, `_frame_neighbors` parity, `_boxes_to_yolo_lines`, `export_trajfusion_onnx`, and `train_model` roundtrip.
 
 ---
 
 ## 3. Current Verification Status
 
-- **Unit & smoke tests (`tests/test_pipeline.py`):** 14/14 passing (`PYTHONPATH=src .venv-track/bin/python tests/test_pipeline.py`).
+- **Unit & smoke tests (`tests/test_pipeline.py`):** 15/15 passing (`PYTHONPATH=src .venv-track/bin/python tests/test_pipeline.py`).
 - **Caches:** `data/frame_cache/` (`end_frame` JPEGs), `data/feat_cache/` (memmapped `fp16` `ResNet18` `(256, 6, 6)` ROI features), and `data/cache/bg_flow_v3.pkl` (370 clips upper-frame `(tx, ty, bg_scale)` flow) built and reused automatically.
 - **Trained Checkpoints & Benchmarks (`results/*.json`):**
   - **TTE SAM-only (`trajfusion_pie_jaad_tte`, 8-D baseline):**
@@ -82,6 +85,14 @@ Large raw assets are symlinked from the original project (no disk duplication, a
     - `test_pie`: `AUC = 0.910`, `F1 = 0.809`, `P = 0.779`, `R = 0.840`, `Acc = 0.820`, `ADE = 11.6 px`
     - `test_jaad`: `AUC = 0.939`, `F1 = 0.854`, `P = 0.785`, `R = 0.937`, `Acc = 0.843`, `ADE = 17.1 px`
     - `test_jaad_beh`: `AUC = 0.827`, `F1 = 0.916`, `P = 0.896`, `R = 0.937`, `Acc = 0.852`, `ADE = 21.1 px`
+  - **Horizon MobileNetV3-Small VAM (`trajfusion_pie_jaad_horizon_mbv3`, `1.4 MB` ckpt, frozen `mobilenet_v3_small[:9]` `190K` params + affine looming + calibration, 197.4s):**
+    - `val_auc = 0.903`, `thr = 0.34`, `thr_f05 = 0.70`, `val_ade = 13.6 px`
+    - `test_pie`: `AUC = 0.898`, `F1 = 0.791`, `P = 0.766`, `R = 0.818`, `Acc = 0.804`, `ADE = 11.7 px`
+    - `test_jaad`: `AUC = 0.932`, `F1 = 0.827`, `P = 0.734`, `R = 0.947`, `Acc = 0.805`, `ADE = 17.2 px`
+    - `test_jaad_beh`: `AUC = 0.840`, `F1 = 0.918`, `P = 0.892`, `R = 0.947`, `Acc = 0.855`, `ADE = 21.0 px`
+  - **Mobile ONNX Export (`export/mobile/manifest.json`):**
+    - `trajfusion_pie_jaad_horizon_mbv3.onnx`: **`1.56 MB`**, `5.96e-8` max parity diff vs PyTorch, **`1.38 ms`** (`B=1`) / **`2.34 ms`** (`B=4`) on ORT CPU.
+    - `yolo26n_jaad_640.onnx`: **`9.35 MB`**, **`13.53 ms`** (`B=1`) on ORT CPU.
   - **PIE-only Horizon (`--datasets pie`, pre-14D): no speed vs `--speed` (OBD):**
     - Without speed (`trajfusion_pie_horizon`): `test_pie AUC = 0.891`, `F1 = 0.786` (`test_jaad AUC = 0.869`)
     - With OBD speed (`trajfusion_pie_horizon_spd`): `test_pie AUC = 0.904`, `F1 = 0.800` (`test_jaad AUC = 0.857`)
@@ -89,12 +100,13 @@ Large raw assets are symlinked from the original project (no disk duplication, a
   - Stock `yolo26n.pt` (`person`): `P = 0.723`, `R = 0.552`, `mAP@50 = 0.621`, `mAP@50-95 = 0.303`
   - Fine-tuned `yolo26n_jaad.pt`: **`P = 0.881`**, **`R = 0.743`**, **`mAP@50 = 0.825`** (`+0.205`), **`mAP@50-95 = 0.480`** (`+0.177`)
 - **Single-Pass Streaming Video Inference (`pcp.infer` with poly_traj + affine looming VAM `--ema 0.35 --f05`, `thr=0.72`):**
-  - `yolo11m.pt` (`38.8 MB`): JAAD straight `22.5%` (`29.43 FPS`), JAAD turn `20.6%` (`28.98 FPS`), NYC `16.1%` (`33.35 FPS`)
-  - `yolo26n_jaad.pt` (`5.4 MB`): JAAD straight **`21.3%`** (`922` preds at `29.85 FPS`, recovers dark-SUV crosser `id42 0.92`), JAAD turn **`19.5%`** (`2,404` preds at `31.24 FPS`), NYC **`17.5%`** (`1,501` preds at **`36.35 FPS`**, `7.85 ms` track)
+  - `yolo11m.pt` (`38.8 MB` + ResNet18): JAAD straight `22.5%` (`29.43 FPS`), JAAD turn `20.6%` (`28.98 FPS`), NYC `16.1%` (`33.35 FPS`)
+  - `yolo26n_jaad.pt` (`5.4 MB` + ResNet18): JAAD straight `21.3%` (`922` preds at `29.85 FPS`, recovers dark-SUV crosser `id42 0.92`), JAAD turn `19.5%` (`2,404` preds at `31.24 FPS`), NYC `17.5%` (`1,501` preds at **`36.35 FPS`**, `7.85 ms` track)
+  - **All-mobile (`yolo26n_jaad.pt` `5.4 MB` + `horizon_mbv3.pt` `1.4 MB`):** JAAD straight `20.9%` (`922` preds, `27.92 FPS`), NYC **`15.4%`** (`1,501` preds at **`34.91 FPS`**)
 
 ---
 
 ## 4. Remaining Directions
 
-1. **Mobile VAM & Android Export (Pixel 9 Pro XL):** Shrink VAM (`ResNet18` `2.82M` params -> `MobileNetV3-Small` `<0.6M` params) and export both `yolo26n_jaad.pt` + mobile `TrajFusionNet` to **LiteRT (`.tflite`) / ONNX**.
+1. **Android App Packaging (Pixel 9 Pro XL):** Wrap `export/mobile/yolo26n_jaad_640.onnx` + `trajfusion_pie_jaad_horizon_mbv3.onnx` (via ONNX Runtime Mobile / NNAPI + CameraX + ByteTrack + `160x90` LK flow or device IMU) into a Kotlin/Android Studio app.
 2. **Temporal VAM & Stratified Evaluation:** Give VAM lightweight 2-frame crop motion (`[t-8, t]`) and add a `pcp.eval` CLI for stratified driving-regime evaluation.

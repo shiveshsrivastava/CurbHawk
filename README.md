@@ -3,7 +3,7 @@
 Clean, lightweight rebuild inspired by **TrajFusionNet** ([arXiv:2508.19866](https://arxiv.org/abs/2508.19866)):
 
 - **TrajPredictor + SAM (Sequence Attention Module):** Predicts future 30-frame cumulative bounding-box offsets from 16 observed frames, then encodes `[observed + predicted]` trajectories with 14-D scale-invariant & smoothed motion features, ego-motion compensated upper-frame optical flow + crowd neighbor context (`ego_context_features`), and optional PIE OBD speed.
-- **VAM (Visual Attention Module, optional `--visual`):** Frozen ImageNet `ResNet18` (`conv1..layer3`) over `96x96` GPU-cropped local pedestrian+curb ROIs fused with exact `6x6` spatial coverage maps of observed/predicted boxes via `LKABlock` + `AttnPool`, added via a zero-initialized residual gate after a 5-epoch SAM warmup.
+- **VAM (Visual Attention Module, optional `--visual`):** Frozen ImageNet `ResNet18` (`conv1..layer3`) or mobile **`MobileNetV3-Small`** (`features[:9]`, `190K` params, `--vis-backbone mobilenet_v3_small`) over `96x96` pedestrian+curb ROIs fused with `6x6` spatial coverage maps of observed/predicted boxes via `LKABlock` + `AttnPool`, added via a residual gate after SAM warmup (`forward_mobile` removes `grid_sample` for clean mobile export).
 - **Honest data & splits:**
   - Strict `PIE_SPLITS` (`set03` held out) and `JAAD default` splits.
   - Fixes JAAD crossers missing `crossing_point` using their first annotated `cross == "crossing"` frame.
@@ -13,7 +13,7 @@ Clean, lightweight rebuild inspired by **TrajFusionNet** ([arXiv:2508.19866](htt
 ## Quickstart
 
 ```bash
-# Run unit & smoke tests (14 tests)
+# Run unit & smoke tests (15 tests)
 PYTHONPATH=src .venv-track/bin/python tests/test_pipeline.py
 
 # Fast SAM-only benchmark (PIE + JAAD, TTE 30-60)
@@ -31,7 +31,11 @@ PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie --sampling hor
 # Fine-tune mobile 1-class YOLO26n detector on JAAD pedestrians (~5.4 MB weights, 0.825 mAP50 test)
 PYTHONPATH=src .venv-track/bin/python -m pcp.train_det --epochs 20
 
-# Streaming inference on video or camera (e.g. "0" / rtsp://) using saved checkpoints (--f05 for cleaner live alerts)
+# Mobile MobileNetV3-Small VAM horizon model (~1.4 MB ckpt, 0.840 JAAD_beh AUC) & ONNX export
+PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --sampling horizon --visual --vis-backbone mobilenet_v3_small
+PYTHONPATH=src .venv-track/bin/python -m pcp.export_mobile
+
+# Streaming inference on video or camera (e.g. "0" / rtsp://) using mobile checkpoints (--f05 for cleaner live alerts)
 PYTHONPATH=src .venv-track/bin/python -m pcp.infer data/video/set03/video_0015.mp4 \
-    --ckpt checkpoints/trajfusion_pie_jaad_horizon_vis.pt --detector checkpoints/yolo26n_jaad.pt --start 140 --seconds 30 --f05
+    --ckpt checkpoints/trajfusion_pie_jaad_horizon_mbv3.pt --detector checkpoints/yolo26n_jaad.pt --start 140 --seconds 30 --f05
 ```

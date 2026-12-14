@@ -25,7 +25,7 @@ from torch.utils.data import DataLoader, Dataset
 
 from .dataset import IMG_H, IMG_W, SampleBatch, build_samples, ensure_frame_cache, load_bg_flow, load_tracks
 from .features import normalize_boxes
-from .model import TrajFusionNet
+from .model import TrajFusionNet, vis_feat_channels
 
 
 class WindowDataset(Dataset):
@@ -36,6 +36,7 @@ class WindowDataset(Dataset):
         speed_std: float = 1.0,
         frame_cache: Path | None = None,
         feat_file: Path | None = None,
+        vis_ch: int = 256,
     ):
         self.obs_boxes = normalize_boxes(torch.from_numpy(batch.obs_boxes))
         self.fut_boxes = normalize_boxes(torch.from_numpy(batch.fut_boxes))
@@ -51,7 +52,7 @@ class WindowDataset(Dataset):
         self.vkeys = batch.video_key
         self.end_frames = batch.end_frame
         self.vis_feats = (
-            np.memmap(feat_file, dtype=np.float16, mode="r", shape=(len(batch), 256, 6, 6))
+            np.memmap(feat_file, dtype=np.float16, mode="r", shape=(len(batch), vis_ch, 6, 6))
             if feat_file is not None and len(batch) > 0 else None
         )
 
@@ -77,9 +78,10 @@ class WindowDataset(Dataset):
         return (*item, img)
 
 
-def _split_feat_path(feat_cache: Path, name: str, sb: SampleBatch) -> Path:
+def _split_feat_path(feat_cache: Path, name: str, sb: SampleBatch, vis_backbone: str = "resnet18") -> Path:
     h = hashlib.sha1(f"{name}:{len(sb)}:{sb.end_frame[:8].tobytes()}:{sb.obs_boxes[:4].tobytes()}".encode()).hexdigest()[:10]
-    return feat_cache / f"{name}_{len(sb)}_{h}_rn18.f16"
+    tag = "rn18" if vis_backbone == "resnet18" else "mbv3s"
+    return feat_cache / f"{name}_{len(sb)}_{h}_{tag}.f16"
 
 
 @torch.no_grad()
@@ -88,28 +90,30 @@ def ensure_vis_feat_cache(
     frame_cache: Path,
     feat_cache: Path = Path("data/feat_cache"),
     device: str = "cuda",
+    vis_backbone: str = "resnet18",
 ) -> dict[str, Path]:
-    """Precompute frozen ResNet18 (256, 6, 6) fp16 ROI features once per split into memmap files."""
+    """Precompute frozen CNN (C, 6, 6) fp16 ROI features once per split into memmap files."""
     feat_cache.mkdir(parents=True, exist_ok=True)
+    feat_ch = vis_feat_channels(vis_backbone)
     paths: dict[str, Path] = {}
     todo: list[tuple[str, SampleBatch, Path]] = []
     for name, sb in splits.items():
         if len(sb) == 0:
             continue
-        p = _split_feat_path(feat_cache, name, sb)
+        p = _split_feat_path(feat_cache, name, sb, vis_backbone=vis_backbone)
         paths[name] = p
-        expected = len(sb) * 256 * 6 * 6 * 2
+        expected = len(sb) * feat_ch * 6 * 6 * 2
         if not p.exists() or p.stat().st_size != expected:
             todo.append((name, sb, p))
     if not todo:
         return paths
 
-    tmp_net = TrajFusionNet(use_visual=True, pretrained_vis=True).to(device).eval()
+    tmp_net = TrajFusionNet(use_visual=True, pretrained_vis=True, vis_backbone=vis_backbone).to(device).eval()
     for name, sb, out_p in todo:
         ds = WindowDataset(sb, frame_cache=frame_cache)
         ld = DataLoader(ds, batch_size=256, shuffle=False, num_workers=2)
         tmp_p = out_p.with_suffix(".tmp")
-        mm = np.memmap(tmp_p, dtype=np.float16, mode="w+", shape=(len(sb), 256, 6, 6))
+        mm = np.memmap(tmp_p, dtype=np.float16, mode="w+", shape=(len(sb), feat_ch, 6, 6))
         pos = 0
         for batch in ld:
             obs_b = batch[0].to(device, non_blocking=True)
@@ -291,6 +295,7 @@ def train_model(
     use_context: bool = True,
     poly_traj: bool = True,
     feat_cache: dict[str, Path] | None = None,
+    vis_backbone: str = "resnet18",
 ):
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(seed)
@@ -302,15 +307,18 @@ def train_model(
 
     uses_feat_cache = bool(use_visual and feat_cache is not None)
     eval_bs = bs * 2 if (not use_visual or uses_feat_cache) else bs
+    vis_ch = vis_feat_channels(vis_backbone)
     ds_tr = WindowDataset(
         tr, sp_mean, sp_std,
         frame_cache if (use_visual and not uses_feat_cache) else None,
         feat_file=feat_cache.get("train") if uses_feat_cache else None,
+        vis_ch=vis_ch,
     )
     ds_va = WindowDataset(
         splits["val"], sp_mean, sp_std,
         frame_cache if (use_visual and not uses_feat_cache) else None,
         feat_file=feat_cache.get("val") if uses_feat_cache else None,
+        vis_ch=vis_ch,
     )
     # num_workers=0 avoids spawning multi-hundred-MB forkserver workers per epoch on low-RAM hosts
     ld_tr = DataLoader(ds_tr, batch_size=bs, shuffle=True, num_workers=0)
@@ -319,7 +327,7 @@ def train_model(
     model = TrajFusionNet(
         obs_len=obs_len, pred_len=pred_len, use_speed=use_speed,
         use_visual=use_visual, rich_motion=rich_motion, use_context=use_context,
-        poly_traj=poly_traj,
+        poly_traj=poly_traj, vis_backbone=vis_backbone,
     ).to(device)
 
     pos_cnt = max(int(tr.label.sum()), 1)
@@ -427,6 +435,7 @@ def train_model(
                 sb, sp_mean, sp_std,
                 frame_cache if (use_visual and not uses_feat_cache) else None,
                 feat_file=feat_cache.get(name) if uses_feat_cache else None,
+                vis_ch=vis_ch,
             ),
             batch_size=eval_bs, shuffle=False, num_workers=0,
         )
@@ -441,7 +450,7 @@ def train_model(
         "cfg": {
             "obs_len": obs_len, "pred_len": pred_len, "use_speed": use_speed,
             "use_visual": use_visual, "rich_motion": rich_motion,
-            "use_context": use_context, "poly_traj": poly_traj,
+            "use_context": use_context, "poly_traj": poly_traj, "vis_backbone": vis_backbone,
         },
         "speed_mean": sp_mean,
         "speed_std": sp_std,
@@ -496,6 +505,7 @@ def main():
     ap.add_argument("--no-hflip", action="store_true", help="disable random horizontal flip augmentation")
     ap.add_argument("--basic-motion", action="store_true", help="use legacy 8-D motion features instead of 14-D")
     ap.add_argument("--no-context", action="store_true", help="disable background optical-flow & neighbor context")
+    ap.add_argument("--vis-backbone", default="resnet18", choices=["resnet18", "mobilenet_v3_small"])
     ap.add_argument("--fbeta", type=float, default=1.0, help="val F-beta for threshold tuning (e.g. 0.5 favors precision)")
     ap.add_argument("--ckpt", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
@@ -514,7 +524,7 @@ def main():
         t1 = time.time()
         frame_cache = ensure_frame_cache(list(splits.values()))
         dev = "cuda" if torch.cuda.is_available() else "cpu"
-        feat_cache = ensure_vis_feat_cache(splits, frame_cache, device=dev)
+        feat_cache = ensure_vis_feat_cache(splits, frame_cache, device=dev, vis_backbone=args.vis_backbone)
         print(f"frame & visual feature cache ready [{time.time() - t1:.1f}s]")
 
     ckpt, info, eval_res = train_model(
@@ -531,12 +541,14 @@ def main():
         rich_motion=not args.basic_motion,
         use_context=use_context,
         feat_cache=feat_cache,
+        vis_backbone=args.vis_backbone,
     )
     print(f"trained in {time.time() - t0:.1f}s | val_auc={info['val_auc']:.3f} thr={info['thr']:.2f} ade={info['val_ade_px']:.1f}px")
     for k, m in eval_res.items():
         print(f"  {k:14s} AUC={m['auc']:.3f}  F1={m['f1']:.3f}  P={m['precision']:.3f}  R={m['recall']:.3f}  ADE={m['ade_px']:.1f}px")
 
-    tag = f"trajfusion_{'_'.join(args.datasets)}_{args.sampling}{'_vis' if args.visual else ''}{'_spd' if args.speed else ''}"
+    vis_tag = ("_mbv3" if args.vis_backbone == "mobilenet_v3_small" else "_vis") if args.visual else ""
+    tag = f"trajfusion_{'_'.join(args.datasets)}_{args.sampling}{vis_tag}{'_spd' if args.speed else ''}"
     ckpt_path = args.ckpt or Path(f"checkpoints/{tag}.pt")
     out_path = args.out or Path(f"results/{tag}.json")
     ckpt_path.parent.mkdir(parents=True, exist_ok=True)

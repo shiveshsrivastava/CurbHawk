@@ -13,7 +13,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from torch import nn
-from torchvision.models import ResNet18_Weights, resnet18
+from torchvision.models import MobileNet_V3_Small_Weights, ResNet18_Weights, mobilenet_v3_small, resnet18
 
 from .features import boxes_to_motion, ego_context_features
 
@@ -288,13 +288,28 @@ def traj_heatmaps(
     return torch.cat([_cov(obs_c), _cov(pred_c)], dim=1)
 
 
-class VisualAttentionModule(nn.Module):
-    """VAM: frozen ResNet18 semantic features + trajectory spatial coverage + LKA spatial attention."""
+VIS_BACKBONE_CHANNELS = {"resnet18": 256, "mobilenet_v3_small": 48}
 
-    def __init__(self, d_model: int = 64, pretrained: bool = True):
+
+def vis_feat_channels(backbone: str) -> int:
+    if backbone not in VIS_BACKBONE_CHANNELS:
+        raise ValueError(f"Unsupported vis_backbone {backbone!r}; expected one of {tuple(VIS_BACKBONE_CHANNELS)}")
+    return VIS_BACKBONE_CHANNELS[backbone]
+
+
+class VisualAttentionModule(nn.Module):
+    """VAM: frozen CNN backbone features + trajectory spatial coverage + LKA spatial attention."""
+
+    def __init__(self, d_model: int = 64, pretrained: bool = True, backbone: str = "resnet18"):
         super().__init__()
-        rn = resnet18(weights=ResNet18_Weights.DEFAULT if pretrained else None)
-        self.backbone = nn.Sequential(rn.conv1, rn.bn1, rn.relu, rn.maxpool, rn.layer1, rn.layer2, rn.layer3)
+        self.backbone_name = backbone
+        feat_ch = vis_feat_channels(backbone)
+        if backbone == "resnet18":
+            rn = resnet18(weights=ResNet18_Weights.DEFAULT if pretrained else None)
+            self.backbone = nn.Sequential(rn.conv1, rn.bn1, rn.relu, rn.maxpool, rn.layer1, rn.layer2, rn.layer3)
+        else:
+            mb = mobilenet_v3_small(weights=MobileNet_V3_Small_Weights.DEFAULT if pretrained else None)
+            self.backbone = mb.features[:9]
         for p in self.backbone.parameters():
             p.requires_grad_(False)
         self.backbone.eval()
@@ -303,7 +318,7 @@ class VisualAttentionModule(nn.Module):
         self.register_buffer("img_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
 
         self.proj = nn.Sequential(
-            nn.Conv2d(258, d_model, 1),
+            nn.Conv2d(feat_ch + 2, d_model, 1),
             nn.GroupNorm(min(8, d_model), d_model),
             nn.GELU(),
             nn.Dropout2d(0.2),
@@ -318,10 +333,9 @@ class VisualAttentionModule(nn.Module):
 
     @torch.no_grad()
     def extract_backbone_feats(self, imgs: torch.Tensor, obs_boxes_norm: torch.Tensor) -> torch.Tensor:
-        """Crop 96x96 local pedestrian+curb ROI and run frozen ResNet18 -> (B, 256, 6, 6)."""
+        """Crop 96x96 local pedestrian+curb ROI and run frozen backbone -> (B, C, 6, 6)."""
         crops, _, _ = crop_ped_context(imgs, obs_boxes_norm, obs_boxes_norm, crop_hw=(96, 96))
-        crops_norm = (crops - self.img_mean) / self.img_std
-        return self.backbone(crops_norm)
+        return self.backbone((crops - self.img_mean) / self.img_std)
 
     def forward_from_feats(
         self,
@@ -335,6 +349,16 @@ class VisualAttentionModule(nn.Module):
         cov = traj_heatmaps(obs_c, pred_c, grid_hw=feat.shape[-2:])  # (B, 2, 6, 6)
         h = self.proj(torch.cat([feat, cov], dim=1))  # (B, d_model, 6, 6)
         return self.pool(h.flatten(2).transpose(1, 2))
+
+    def forward_crops(
+        self,
+        roi_crops: torch.Tensor,
+        obs_boxes_norm: torch.Tensor,
+        pred_boxes_norm: torch.Tensor,
+    ) -> torch.Tensor:
+        """Evaluate VAM directly from pre-cropped [0, 1] (B, 3, 96, 96) ROIs (no grid_sample)."""
+        feat = self.backbone((roi_crops - self.img_mean) / self.img_std)
+        return self.forward_from_feats(feat, obs_boxes_norm, pred_boxes_norm)
 
     def forward(
         self,
@@ -358,6 +382,7 @@ class TrajFusionNet(nn.Module):
         use_context: bool = False,
         poly_traj: bool = False,
         pretrained_vis: bool = True,
+        vis_backbone: str = "resnet18",
         dropout: float = 0.2,
     ):
         super().__init__()
@@ -368,6 +393,7 @@ class TrajFusionNet(nn.Module):
         self.rich_motion = rich_motion
         self.use_context = use_context
         self.poly_traj = poly_traj
+        self.vis_backbone = vis_backbone
 
         self.traj_pred = TrajPredictor(
             obs_len, pred_len, d_model=d_model, use_speed=use_speed,
@@ -377,11 +403,32 @@ class TrajFusionNet(nn.Module):
             obs_len, pred_len, d_model=d_model, use_speed=use_speed,
             rich_motion=rich_motion, use_context=use_context,
         )
-        self.vam = VisualAttentionModule(d_model=d_model, pretrained=pretrained_vis) if use_visual else None
+        self.vam = (
+            VisualAttentionModule(d_model=d_model, pretrained=pretrained_vis, backbone=vis_backbone)
+            if use_visual else None
+        )
         self.vis_norm = nn.LayerNorm(d_model) if use_visual else None
         self.vis_drop = nn.Dropout(0.4) if use_visual else None
         self.vis_gate = nn.Parameter(torch.zeros(1)) if use_visual else None
         self.head = nn.Sequential(nn.Dropout(dropout), nn.Linear(d_model, 1))
+
+    def forward_mobile(
+        self,
+        obs_boxes_norm: torch.Tensor,
+        obs_flow: torch.Tensor | None = None,
+        obs_nbr: torch.Tensor | None = None,
+        roi_crops: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """GridSample-free forward pass taking pre-cropped (B, 3, 96, 96) ROIs for mobile export."""
+        pred_boxes_norm = self.traj_pred(obs_boxes_norm, None)
+        sam_pred = pred_boxes_norm.detach() if self.poly_traj else pred_boxes_norm
+        z = self.sam(obs_boxes_norm, sam_pred, None, obs_flow, obs_nbr)
+        if self.vam is not None:
+            if roi_crops is None:
+                raise ValueError("roi_crops required when use_visual=True in forward_mobile")
+            v_emb = self.vam.forward_crops(roi_crops, obs_boxes_norm, pred_boxes_norm.detach())
+            z = z + torch.tanh(self.vis_gate) * self.vis_drop(self.vis_norm(v_emb))
+        return self.head(z).squeeze(-1), pred_boxes_norm
 
     def forward(
         self,

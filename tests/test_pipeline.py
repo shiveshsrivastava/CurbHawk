@@ -1,10 +1,13 @@
+import tempfile
+from pathlib import Path
 import numpy as np
 import torch
 
 from pcp.dataset import Track, _build_neighbor_lookup, _track_neighbor_features, build_samples
+from pcp.export_mobile import export_trajfusion_onnx
 from pcp.features import boxes_to_motion, ego_context_features, normalize_boxes
 from pcp.infer import _frame_neighbors, _resolve_threshold, _smooth_boxes, _smooth_probs
-from pcp.model import TrajFusionNet
+from pcp.model import TrajFusionNet, crop_ped_context
 from pcp.train import _calibrate_logits, _random_hflip, train_model
 from pcp.train_det import _boxes_to_yolo_lines
 
@@ -89,6 +92,16 @@ def test_trajfusion_sam_and_vam_shapes_and_grads():
         logit_e1, pred_e1 = m_vis(obs, imgs=imgs, obs_flow=fl, obs_nbr=nb)
         logit_e2, pred_e2 = m_vis(obs, vis_feats=vf, obs_flow=fl, obs_nbr=nb)
     assert torch.allclose(logit_e1, logit_e2, atol=1e-5) and torch.allclose(pred_e1, pred_e2, atol=1e-5)
+
+    m_mb = TrajFusionNet(
+        use_visual=True, pretrained_vis=False, rich_motion=True, use_context=True,
+        poly_traj=True, vis_backbone="mobilenet_v3_small",
+    ).eval()
+    with torch.no_grad():
+        crops, _, _ = crop_ped_context(imgs, obs, obs, crop_hw=(96, 96))
+        l_img, p_img = m_mb(obs, imgs=imgs, obs_flow=fl, obs_nbr=nb)
+        l_mob, p_mob = m_mb.forward_mobile(obs, fl, nb, crops)
+    assert l_img.shape == (4,) and torch.allclose(l_img, l_mob, atol=1e-5) and torch.allclose(p_img, p_mob, atol=1e-5)
 
 
 def test_motion_features_shape():
@@ -210,6 +223,25 @@ def test_boxes_to_yolo_lines_clip_and_norm():
     assert cls == "0"
     assert np.isclose(float(cx), 0.095) and np.isclose(float(cy), 0.3)
     assert np.isclose(float(w), 0.19) and np.isclose(float(h), 0.2)
+
+
+def test_export_trajfusion_onnx_parity():
+    cfg = {
+        "obs_len": 16, "pred_len": 30, "use_speed": False, "use_visual": True,
+        "rich_motion": True, "use_context": True, "poly_traj": True,
+        "vis_backbone": "mobilenet_v3_small",
+    }
+    net = TrajFusionNet(**cfg, pretrained_vis=False).eval()
+    ckpt = {
+        "state_dict": net.state_dict(), "cfg": cfg,
+        "thr": 0.4, "thr_f05": 0.7, "cal_temp": 1.5, "cal_bias": 0.1,
+    }
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "mob.pt"
+        torch.save(ckpt, p)
+        info = export_trajfusion_onnx(p, Path(td) / "out")
+        assert Path(info["onnx"]).exists()
+        assert info["max_prob_diff"] < 1e-4 and info["max_pred_diff"] < 1e-4
 
 
 if __name__ == "__main__":
