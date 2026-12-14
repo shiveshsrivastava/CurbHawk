@@ -52,16 +52,16 @@ Large raw assets are symlinked from the original project (no disk duplication, a
    - Blocks `--speed` when `jaad` is included so real/fake speeds are never mixed, and saves self-contained checkpoints (`state_dict`, `cfg`, `speed_mean`, `speed_std`, `thr`, `thr_f05`, `cal_temp`, `cal_bias`).
 
 5. **`src/pcp/infer.py`**
-   - Loads a saved `.pt` checkpoint, runs `YOLO11 + ByteTrack` + per-frame `frame_bg_flow` in a single tracking pass, computes neighbor context via `_build_neighbor_lookup` / `_track_neighbor_features`, smooths boxes (`k=5`), applies `cal_temp`/`cal_bias`, causal probability EMA (`--ema 0.35`), and `--f05` / `--thr` thresholding, and outputs an H.264 `.mp4` + `.json`.
+   - Implements `OnlinePredictor` for single-pass, zero-lookahead streaming over video files, camera indices, or RTSP URLs: runs `frame_bg_flow`, `YOLO11 + ByteTrack`, causal box smoothing (`k=5`), causal per-frame neighbor context (`_frame_neighbors`), `TrajFusionNet` inference, `cal_temp`/`cal_bias`, causal EMA (`--ema 0.35`), and rendering in one pass per frame, logging `streaming_fps` and per-stage latency in the output `.json`.
 
 6. **`tests/test_pipeline.py`**
-   - 11 unit and smoke tests covering `tte` vs `horizon` sampling, frame gaps, 8-D/14-D/7-D features, SAM + ResNet18 VAM + context forward/backward shapes, `_calibrate_logits`, `_random_hflip`, `_smooth_probs`, `_resolve_threshold`, and `train_model` roundtrip.
+   - 13 unit and smoke tests covering `tte` vs `horizon` sampling, frame gaps, 8-D/14-D/10-D features, SAM + ResNet18 VAM + context forward/backward shapes, `_calibrate_logits`, `_random_hflip`, `_smooth_probs`, `_resolve_threshold`, causal `_smooth_boxes`, `_frame_neighbors` parity, and `train_model` roundtrip.
 
 ---
 
 ## 3. Current Verification Status
 
-- **Unit & smoke tests (`tests/test_pipeline.py`):** 11/11 passing (`PYTHONPATH=src .venv-track/bin/python tests/test_pipeline.py`).
+- **Unit & smoke tests (`tests/test_pipeline.py`):** 13/13 passing (`PYTHONPATH=src .venv-track/bin/python tests/test_pipeline.py`).
 - **Caches:** `data/frame_cache/` (`end_frame` JPEGs), `data/feat_cache/` (memmapped `fp16` `ResNet18` `(256, 6, 6)` ROI features), and `data/cache/bg_flow_v3.pkl` (370 clips upper-frame `(tx, ty, bg_scale)` flow) built and reused automatically.
 - **Trained Checkpoints & Benchmarks (`results/*.json`):**
   - **TTE SAM-only (`trajfusion_pie_jaad_tte`, 8-D baseline):**
@@ -82,13 +82,13 @@ Large raw assets are symlinked from the original project (no disk duplication, a
   - **PIE-only Horizon (`--datasets pie`, pre-14D): no speed vs `--speed` (OBD):**
     - Without speed (`trajfusion_pie_horizon`): `test_pie AUC = 0.891`, `F1 = 0.786` (`test_jaad AUC = 0.869`)
     - With OBD speed (`trajfusion_pie_horizon_spd`): `test_pie AUC = 0.904`, `F1 = 0.800` (`test_jaad AUC = 0.857`)
-- **Video Inference (`pcp.infer` with poly_traj + affine looming VAM `--ema 0.35 --f05`, `thr=0.72`):**
-  - JAAD straight (`jaad/video_0251.mp4`, 7s): **`22.4%`** flagged (`id74 0.94`, `id101 0.99`, sidewalk pedestrians `0.09–0.46`)
-  - JAAD ego-turning (`jaad/video_0223.mp4`, 14s): **`20.8%`** flagged
-  - External NYC sidewalk (`nyc_downtown_1080p.webm`, 30s): **`17.6%`** flagged (down from `21.0%` prior and `50.1% / 70.7%` in v1; static sidewalk `id61`/`id83` stay green during forward acceleration)
+- **Single-Pass Streaming Video Inference (`pcp.infer` with poly_traj + affine looming VAM `--ema 0.35 --f05`, `thr=0.72`):**
+  - JAAD straight (`jaad/video_0251.mp4`, 7s): **`22.5%`** flagged at **`29.43 FPS`** (`33.98 ms/frame`, `653` predictions)
+  - JAAD ego-turning (`jaad/video_0223.mp4`, 14s): **`20.6%`** flagged at **`28.98 FPS`** (`34.51 ms/frame`, `2653` predictions)
+  - External NYC sidewalk (`nyc_downtown_1080p.webm`, 30s): **`16.1%`** flagged at **`33.35 FPS`** (`29.99 ms/frame`, `1530` predictions)
 
 ---
 
 ## 4. Remaining Directions
 
-1. **Streaming & inference speed (`infer.py`):** Combine tracking, `use_visual` extraction, and rendering into a single video pass and switch `_smooth_boxes` to causal smoothing for strict zero-lookahead live streaming.
+1. **Temporal VAM & Stratified Evaluation:** Give `VisualAttentionModule` lightweight 2-frame crop motion (`[t-8, t]`) so static curb standers are visually separated from pedestrians mid-stride, and add a `pcp.eval` CLI for stratified driving-regime evaluation.

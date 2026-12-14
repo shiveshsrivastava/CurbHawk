@@ -8,12 +8,12 @@ Clean, lightweight rebuild inspired by **TrajFusionNet** ([arXiv:2508.19866](htt
   - Strict `PIE_SPLITS` (`set03` held out) and `JAAD default` splits.
   - Fixes JAAD crossers missing `crossing_point` using their first annotated `cross == "crossing"` frame.
   - Supports both `tte` (benchmark) and `horizon` (sliding-window across full tracks for live video, avoiding the PIE `last_frame - 2` endpoint shortcut).
-- **Calibrated checkpointed inference:** `pcp.train` fits val logit temperature scaling (`cal_temp`, `cal_bias`) and saves self-contained `.pt` checkpoints (with both `thr` and `thr_f05`); `pcp.infer` runs YOLO11m + ByteTrack + per-frame background flow + causal probability EMA (`--ema 0.35`) and `--f05` / `--thr` thresholding.
+- **Calibrated single-pass streaming inference:** `pcp.train` fits val logit temperature scaling (`cal_temp`, `cal_bias`) and saves self-contained `.pt` checkpoints (with both `thr` and `thr_f05`); `pcp.infer` runs zero-lookahead single-pass streaming (`OnlinePredictor`: YOLO11m + ByteTrack + causal box smoothing + affine background flow + online neighbor context + `TrajFusionNet` + causal EMA) at **29–33 FPS** on video files, camera indices, or RTSP streams.
 
 ## Quickstart
 
 ```bash
-# Run unit & smoke tests (11 tests)
+# Run unit & smoke tests (13 tests)
 PYTHONPATH=src .venv-track/bin/python tests/test_pipeline.py
 
 # Fast SAM-only benchmark (PIE + JAAD, TTE 30-60)
@@ -28,7 +28,7 @@ PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --samplin
 # PIE-only with real OBD speed
 PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie --sampling horizon --speed
 
-# Inference on video using saved checkpoint (--f05 for cleaner live alerts)
+# Streaming inference on video or camera (e.g. "0" / rtsp://) using saved checkpoint (--f05 for cleaner live alerts)
 PYTHONPATH=src .venv-track/bin/python -m pcp.infer data/video/set03/video_0015.mp4 \
     --ckpt checkpoints/trajfusion_pie_jaad_horizon.pt --start 140 --seconds 30 --f05
 ```

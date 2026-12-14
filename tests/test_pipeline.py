@@ -1,9 +1,9 @@
 import numpy as np
 import torch
 
-from pcp.dataset import Track, build_samples
+from pcp.dataset import Track, _build_neighbor_lookup, _track_neighbor_features, build_samples
 from pcp.features import boxes_to_motion, ego_context_features, normalize_boxes
-from pcp.infer import _resolve_threshold, _smooth_probs
+from pcp.infer import _frame_neighbors, _resolve_threshold, _smooth_boxes, _smooth_probs
 from pcp.model import TrajFusionNet
 from pcp.train import _calibrate_logits, _random_hflip, train_model
 
@@ -169,6 +169,36 @@ def test_resolve_threshold():
     assert _resolve_threshold(ckpt, use_f05=True) == 0.64
     assert _resolve_threshold(ckpt, thr_override=0.50, use_f05=True) == 0.50
     assert _resolve_threshold({"thr": 0.32}, use_f05=True) == 0.32
+
+
+def test_causal_smooth_boxes_zero_lookahead():
+    bx = np.array([[i * 10, 100, i * 10 + 40, 220] for i in range(8)], dtype=np.float32)
+    bx_mod = bx.copy()
+    bx_mod[5:] += 500.0
+    sm_a = _smooth_boxes(bx, k=5, causal=True)
+    sm_b = _smooth_boxes(bx_mod, k=5, causal=True)
+    assert np.allclose(sm_a[:5], sm_b[:5])
+    assert np.allclose(sm_a[4], bx[:5].mean(0))
+
+
+def test_frame_neighbors_matches_offline_batch():
+    t1 = _make_track(n=20, crossing=0, event_frame=-1)
+    t2 = _make_track(n=20, crossing=0, event_frame=-1)
+    t2.ped_id = "p2"
+    t2.boxes = t2.boxes + np.array([60.0, 0.0, 60.0, 0.0], dtype=np.float32)
+    by_vf = _build_neighbor_lookup([t1, t2])
+    off1 = _track_neighbor_features(t1, by_vf)
+
+    prev = {}
+    on1 = []
+    for i in range(20):
+        cur = {1: t1.boxes[i], 2: t2.boxes[i]}
+        vecs, prev = _frame_neighbors(cur, prev, int(t1.frames[i]), (1920, 1080))
+        on1.append(vecs[1])
+    on1 = np.stack(on1)
+    assert np.allclose(on1[1:], off1[1:], atol=1e-6)
+    solo, _ = _frame_neighbors({1: t1.boxes[0]}, {}, 0, (1920, 1080))
+    assert np.allclose(solo[1], np.array([0.0, 1.0, 0.0], dtype=np.float32))
 
 
 if __name__ == "__main__":
