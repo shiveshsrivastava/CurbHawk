@@ -29,11 +29,11 @@ PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --samplin
 PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie --sampling horizon --speed
 
 # Fine-tune mobile 1-class YOLO26n detector on JAAD pedestrians (~5.4 MB weights, 0.825 mAP50 test)
-PYTHONPATH=src .venv-track/bin/python -m pcp.train_det --epochs 20
+PYTHONPATH=src .venv-track/bin/python -m pcp.train --det --epochs 20
 
 # Mobile MobileNetV3-Small VAM horizon model (~1.4 MB ckpt, 0.840 JAAD_beh AUC) & ONNX export
 PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --sampling horizon --visual --vis-backbone mobilenet_v3_small
-PYTHONPATH=src .venv-track/bin/python -m pcp.export_mobile
+PYTHONPATH=src .venv-track/bin/python -m pcp.infer --export --ckpt checkpoints/trajfusion_pie_jaad_horizon_mbv3.pt --detector checkpoints/yolo26n_jaad.pt
 
 # Streaming inference on video or camera (e.g. "0" / rtsp://) using mobile checkpoints (--f05 for cleaner live alerts)
 PYTHONPATH=src .venv-track/bin/python -m pcp.infer data/video/set03/video_0015.mp4 \

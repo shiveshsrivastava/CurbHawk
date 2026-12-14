@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import time
 from collections import deque
@@ -22,11 +23,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
+from torch import nn
 from ultralytics import YOLO
 
 from .dataset import frame_bg_flow, neighbor_summary
-from .features import normalize_boxes
-from .model import TrajFusionNet
+from .model import TrajFusionNet, normalize_boxes
 
 
 def _smooth_boxes(boxes: np.ndarray, k: int = 5, causal: bool = True) -> np.ndarray:
@@ -415,9 +416,111 @@ def run_inference(
     print(f"wrote {out_path}: {stats}")
 
 
+class _MobileTrajWrapper(nn.Module):
+    def __init__(self, net: TrajFusionNet, cal_temp: float, cal_bias: float):
+        super().__init__()
+        self.net = net
+        self.cal_temp = float(cal_temp)
+        self.cal_bias = float(cal_bias)
+
+    def forward(
+        self,
+        obs_boxes_norm: torch.Tensor,
+        obs_flow: torch.Tensor,
+        obs_nbr: torch.Tensor,
+        roi_crops: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        logit, pred = self.net.forward_mobile(obs_boxes_norm, obs_flow, obs_nbr, roi_crops)
+        return torch.sigmoid(logit / self.cal_temp + self.cal_bias), pred
+
+
+def export_trajfusion_onnx(ckpt_path: Path, out_dir: Path = Path("export/mobile")) -> dict:
+    """Export TrajFusionNet to single-file ONNX and verify PyTorch parity + ORT CPU latency."""
+    import onnx
+    import onnxruntime as ort
+
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    cfg = ckpt["cfg"]
+    net = TrajFusionNet(**cfg, pretrained_vis=False).eval()
+    net.load_state_dict(ckpt["state_dict"])
+    wrapper = _MobileTrajWrapper(net, ckpt.get("cal_temp", 1.0), ckpt.get("cal_bias", 0.0)).eval()
+
+    obs_len = int(cfg["obs_len"])
+    base = torch.tensor([0.30, 0.35, 0.38, 0.65], dtype=torch.float32)
+    step = torch.tensor([0.004, 0.0, 0.004, 0.0], dtype=torch.float32)
+    obs = torch.stack([base + t * step for t in range(obs_len)], dim=0).unsqueeze(0).repeat(2, 1, 1)
+    flow = torch.zeros(2, obs_len, 3, dtype=torch.float32)
+    nbr = torch.zeros(2, obs_len, 3, dtype=torch.float32)
+    nbr[:, :, 1] = 1.0
+    use_vis = bool(cfg.get("use_visual", False))
+    inputs = (obs, flow, nbr, torch.rand(2, 3, 96, 96)) if use_vis else (obs, flow, nbr)
+    in_names = ["obs_boxes_norm", "obs_flow", "obs_nbr"] + (["roi_crops"] if use_vis else [])
+    b_dim = torch.export.Dim("batch", min=1, max=256)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    onnx_path = out_dir / f"{ckpt_path.stem}.onnx"
+    torch.onnx.export(
+        wrapper, inputs, str(onnx_path),
+        input_names=in_names, output_names=["prob", "pred_boxes_norm"],
+        dynamic_shapes=tuple({0: b_dim} for _ in inputs), dynamo=True,
+    )
+    model_onnx = onnx.load(str(onnx_path))
+    onnx.checker.check_model(model_onnx)
+    onnx.save_model(model_onnx, str(onnx_path), save_as_external_data=False)
+
+    with torch.no_grad():
+        pt_prob, pt_pred = wrapper(*inputs)
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    feed = {n: t.numpy() for n, t in zip(in_names, inputs)}
+    ort_prob, ort_pred = sess.run(None, feed)
+
+    def _bench(fd: dict[str, np.ndarray], iters: int = 100) -> float:
+        for _ in range(10):
+            sess.run(None, fd)
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            sess.run(None, fd)
+        return (time.perf_counter() - t0) * 1000.0 / iters
+
+    return {
+        "onnx": str(onnx_path),
+        "size_mb": round(onnx_path.stat().st_size / 1048576, 3),
+        "vis_backbone": cfg.get("vis_backbone", "none" if not use_vis else "resnet18"),
+        "thr": float(ckpt["thr"]),
+        "thr_f05": float(ckpt.get("thr_f05", ckpt["thr"])),
+        "max_prob_diff": float(np.max(np.abs(pt_prob.numpy() - ort_prob))),
+        "max_pred_diff": float(np.max(np.abs(pt_pred.numpy() - ort_pred))),
+        "cpu_ms_b1": round(_bench({k: v[:1] for k, v in feed.items()}), 2),
+        "cpu_ms_b4": round(_bench({k: np.repeat(v[:1], 4, axis=0) for k, v in feed.items()}), 2),
+    }
+
+
+def export_detector_onnx(det_path: Path, out_dir: Path = Path("export/mobile"), imgsz: int = 640) -> dict:
+    """Export YOLO detector to static ONNX and measure ORT CPU latency."""
+    import onnx
+    import onnxruntime as ort
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    exported = Path(YOLO(str(det_path)).export(format="onnx", imgsz=imgsz, simplify=False, dynamic=False))
+    dst = out_dir / f"{det_path.stem}_{imgsz}.onnx"
+    if exported.resolve() != dst.resolve():
+        shutil.move(str(exported), str(dst))
+    onnx.checker.check_model(onnx.load(str(dst)))
+    sess = ort.InferenceSession(str(dst), providers=["CPUExecutionProvider"])
+    in_name = sess.get_inputs()[0].name
+    dummy = np.random.rand(1, 3, imgsz, imgsz).astype(np.float32)
+    for _ in range(5):
+        sess.run(None, {in_name: dummy})
+    t0 = time.perf_counter()
+    for _ in range(30):
+        sess.run(None, {in_name: dummy})
+    cpu_ms = (time.perf_counter() - t0) * 1000.0 / 30
+    return {"onnx": str(dst), "size_mb": round(dst.stat().st_size / 1048576, 3), "imgsz": imgsz, "cpu_ms_b1": round(cpu_ms, 2)}
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("video", help="Video file path, camera index (e.g. 0), or stream URL")
+    ap.add_argument("video", nargs="?", help="Video file path, camera index (e.g. 0), or stream URL")
     ap.add_argument("--ckpt", type=Path, required=True)
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--seconds", type=float, default=30.0, help="Seconds to process (<=0 runs full stream)")
@@ -428,7 +531,20 @@ def main():
     ap.add_argument("--ema", type=float, default=0.35, help="causal prob EMA alpha (1.0 disables smoothing)")
     ap.add_argument("--thr", type=float, default=None, help="override checkpoint decision threshold")
     ap.add_argument("--f05", action="store_true", help="use checkpoint val F0.5 threshold for higher precision")
+    ap.add_argument("--export", action="store_true", help="export ckpt & detector to ONNX in export/mobile")
+    ap.add_argument("--imgsz", type=int, default=640, help="ONNX export detector image size")
     args = ap.parse_args()
+    if args.export:
+        out_dir = args.out or Path("export/mobile")
+        manifest = {
+            "trajfusion": export_trajfusion_onnx(args.ckpt, out_dir),
+            "detector": export_detector_onnx(Path(args.detector), out_dir, imgsz=args.imgsz),
+        }
+        (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+        print(json.dumps(manifest, indent=2))
+        return
+    if not args.video:
+        ap.error("video is required unless --export is set")
     run_inference(
         args.video, args.ckpt, args.start, args.seconds, args.detector,
         args.conf, args.min_h, args.out, ema=args.ema, thr_override=args.thr, use_f05=args.f05,

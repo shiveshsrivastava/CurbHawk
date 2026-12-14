@@ -13,7 +13,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 import time
+import xml.etree.ElementTree as ET
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -22,10 +26,10 @@ import torch
 from sklearn.metrics import accuracy_score, f1_score, fbeta_score, precision_score, recall_score, roc_auc_score
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
+from ultralytics import YOLO
 
-from .dataset import IMG_H, IMG_W, SampleBatch, build_samples, ensure_frame_cache, load_bg_flow, load_tracks
-from .features import normalize_boxes
-from .model import TrajFusionNet, vis_feat_channels
+from .dataset import IMG_H, IMG_W, SampleBatch, Track, build_samples, ensure_frame_cache, load_bg_flow, load_tracks
+from .model import TrajFusionNet, normalize_boxes, vis_feat_channels
 
 
 class WindowDataset(Dataset):
@@ -492,6 +496,175 @@ def build_dataset_splits(
     return splits
 
 
+def _jaad_people_frames(raw_root: str | Path = "data/raw/JAAD") -> set[tuple[str, int]]:
+    """Return {(video_key, frame)} where JAAD has un-individualized `people` crowd boxes."""
+    out: set[tuple[str, int]] = set()
+    ann_dir = Path(raw_root) / "annotations"
+    if not ann_dir.exists():
+        return out
+    for annt in ann_dir.glob("video_*.xml"):
+        vkey = f"jaad_{annt.stem}"
+        for tr in ET.parse(annt).getroot().iter("track"):
+            if tr.get("label") != "people":
+                continue
+            for b in tr.iter("box"):
+                if b.get("outside") != "1":
+                    out.add((vkey, int(b.get("frame"))))
+    return out
+
+
+def _boxes_to_yolo_lines(boxes: np.ndarray, img_w: int = IMG_W, img_h: int = IMG_H) -> list[str]:
+    """Convert (N, 4) pixel x1,y1,x2,y2 boxes into normalized YOLO class-0 annotation lines."""
+    lines: list[str] = []
+    for x1, y1, x2, y2 in boxes:
+        bx1 = float(np.clip(x1, 0.0, img_w))
+        by1 = float(np.clip(y1, 0.0, img_h))
+        bx2 = float(np.clip(x2, 0.0, img_w))
+        by2 = float(np.clip(y2, 0.0, img_h))
+        bw, bh = (bx2 - bx1) / img_w, (by2 - by1) / img_h
+        if bw <= 1e-4 or bh <= 1e-4:
+            continue
+        lines.append(f"0 {0.5 * (bx1 + bx2) / img_w:.6f} {0.5 * (by1 + by2) / img_h:.6f} {bw:.6f} {bh:.6f}")
+    return lines
+
+
+def _extract_video_split(args: tuple[str, str, str, list[tuple[int, np.ndarray]], Path, tuple[int, int]]) -> int:
+    vkey, vpath, split, items, out_dir, out_wh = args
+    cap = cv2.VideoCapture(vpath)
+    if not cap.isOpened():
+        return 0
+    wanted = {fr: boxes for fr, boxes in items}
+    max_f, written, f = max(wanted), 0, 0
+    while f <= max_f:
+        if f in wanted:
+            ok, img = cap.read()
+            if not ok:
+                break
+            lines = _boxes_to_yolo_lines(wanted[f], img.shape[1], img.shape[0])
+            if lines:
+                stem = f"{vkey}_{f:06d}"
+                cv2.imwrite(
+                    str(out_dir / "images" / split / f"{stem}.jpg"),
+                    cv2.resize(img, out_wh, interpolation=cv2.INTER_AREA),
+                    [cv2.IMWRITE_JPEG_QUALITY, 88],
+                )
+                (out_dir / "labels" / split / f"{stem}.txt").write_text("\n".join(lines) + "\n")
+                written += 1
+        elif not cap.grab():
+            break
+        f += 1
+    cap.release()
+    return written
+
+
+def build_yolo_dataset(
+    out_dir: Path = Path("data/det_jaad"),
+    video_root: Path = Path("data/video"),
+    datasets: tuple[str, ...] = ("jaad",),
+    min_height: float = 16.0,
+    out_wh: tuple[int, int] = (960, 540),
+    workers: int = 4,
+    rebuild: bool = False,
+) -> Path:
+    """Export strided 1-class (person) YOLO dataset, skipping JAAD `people` crowd frames."""
+    yaml_path, manifest = out_dir / "data.yaml", out_dir / "manifest.json"
+    if yaml_path.exists() and manifest.exists() and not rebuild:
+        return yaml_path
+    if rebuild and out_dir.exists():
+        shutil.rmtree(out_dir)
+
+    strides = {("pie", "train"): 20, ("jaad", "train"): 3, ("pie", "val"): 30, ("jaad", "val"): 5, ("pie", "test"): 30, ("jaad", "test"): 10}
+    tracks: list[Track] = []
+    for ds in datasets:
+        tracks.extend(load_tracks(ds))
+    skip_people = _jaad_people_frames()
+
+    by_frame: dict[tuple[str, str, str, str], list[tuple[int, np.ndarray]]] = defaultdict(list)
+    for t in tracks:
+        for idx, fr in enumerate(t.frames.tolist()):
+            if t.occlusion[idx] == 2 or float(t.boxes[idx][3] - t.boxes[idx][1]) < min_height or (t.video_key, fr) in skip_people:
+                continue
+            by_frame[(t.dataset, t.split, t.video_key, t.video_path)].append((fr, t.boxes[idx]))
+
+    jobs_map: dict[tuple[str, str], tuple[str, list[tuple[int, np.ndarray]]]] = {}
+    for (ds, sp, vkey, vpath), entries in sorted(by_frame.items()):
+        vp = video_root / vpath
+        if not vp.exists():
+            continue
+        per_f: dict[int, list[np.ndarray]] = defaultdict(list)
+        for fr, bx in entries:
+            per_f[fr].append(bx)
+        selected = [(fr, np.stack(bxs)) for fr, bxs in sorted(per_f.items()) if fr % strides[(ds, sp)] == 0]
+        if selected:
+            jobs_map[(sp, vkey)] = (str(vp), selected)
+
+    for sp in ("train", "val", "test"):
+        (out_dir / "images" / sp).mkdir(parents=True, exist_ok=True)
+        (out_dir / "labels" / sp).mkdir(parents=True, exist_ok=True)
+
+    jobs = [(vkey, vpath, sp, items, out_dir, out_wh) for (sp, vkey), (vpath, items) in sorted(jobs_map.items())]
+    counts: dict[str, int] = defaultdict(int)
+    t0 = time.time()
+    if workers > 1 and len(jobs) > 1:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            for job, cnt in zip(jobs, ex.map(_extract_video_split, jobs)):
+                counts[job[2]] += cnt
+    else:
+        for job in jobs:
+            counts[job[2]] += _extract_video_split(job)
+
+    yaml_path.write_text(
+        f"path: {out_dir.resolve()}\ntrain: images/train\nval: images/val\ntest: images/test\nnc: 1\nnames: ['person']\n"
+    )
+    info = {"counts": dict(counts), "out_wh": list(out_wh), "min_height": min_height, "seconds": round(time.time() - t0, 1)}
+    manifest.write_text(json.dumps(info, indent=2))
+    print(f"built YOLO dataset at {out_dir}: {info}")
+    return yaml_path
+
+
+def _det_metrics(m) -> dict[str, float]:
+    return {"precision": float(m.box.mp), "recall": float(m.box.mr), "map50": float(m.box.map50), "map50_95": float(m.box.map)}
+
+
+def evaluate_detector(
+    ckpt_out: Path = Path("checkpoints/yolo26n_jaad.pt"),
+    base_weights: str = "yolo26n.pt",
+    data_yaml: Path = Path("data/det_jaad/data.yaml"),
+    imgsz: int = 640,
+    batch: int = 24,
+    results_out: Path = Path("results/yolo26n_jaad.json"),
+) -> dict:
+    m_ft = YOLO(str(ckpt_out)).val(data=str(data_yaml), split="test", imgsz=imgsz, batch=batch, workers=0, verbose=False)
+    m_base = YOLO(base_weights).val(data=str(data_yaml), split="test", imgsz=imgsz, batch=batch, workers=0, classes=[0], verbose=False)
+    summary = {"base_weights": base_weights, "ckpt": str(ckpt_out), "test_finetuned": _det_metrics(m_ft), "test_baseline_person": _det_metrics(m_base)}
+    results_out.parent.mkdir(parents=True, exist_ok=True)
+    results_out.write_text(json.dumps(summary, indent=2))
+    print(f"saved {ckpt_out}: {summary}")
+    return summary
+
+
+def train_detector(
+    base_weights: str = "yolo26n.pt",
+    data_yaml: Path = Path("data/det_jaad/data.yaml"),
+    epochs: int = 20,
+    batch: int = 24,
+    imgsz: int = 640,
+    patience: int = 6,
+    ckpt_out: Path = Path("checkpoints/yolo26n_jaad.pt"),
+    results_out: Path = Path("results/yolo26n_jaad.json"),
+) -> Path:
+    model = YOLO(base_weights)
+    model.train(
+        data=str(data_yaml), epochs=epochs, imgsz=imgsz, batch=batch, workers=0, cache=False,
+        patience=patience, mosaic=0.5, close_mosaic=4, project=str(Path("runs/det").resolve()),
+        name=ckpt_out.stem, exist_ok=True,
+    )
+    ckpt_out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(Path(model.trainer.best), ckpt_out)
+    evaluate_detector(ckpt_out, base_weights=base_weights, data_yaml=data_yaml, imgsz=imgsz, batch=batch, results_out=results_out)
+    return ckpt_out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--datasets", nargs="+", default=["pie", "jaad"], choices=["pie", "jaad"])
@@ -507,9 +680,21 @@ def main():
     ap.add_argument("--no-context", action="store_true", help="disable background optical-flow & neighbor context")
     ap.add_argument("--vis-backbone", default="resnet18", choices=["resnet18", "mobilenet_v3_small"])
     ap.add_argument("--fbeta", type=float, default=1.0, help="val F-beta for threshold tuning (e.g. 0.5 favors precision)")
+    ap.add_argument("--det", action="store_true", help="train/eval 1-class YOLO26n pedestrian detector on JAAD")
+    ap.add_argument("--det-base", default="yolo26n.pt")
+    ap.add_argument("--det-eval-only", action="store_true")
+    ap.add_argument("--det-build-only", action="store_true")
     ap.add_argument("--ckpt", type=Path, default=None)
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
+
+    if args.det or args.det_eval_only or args.det_build_only:
+        yaml_path = build_yolo_dataset()
+        if args.det_eval_only:
+            evaluate_detector(base_weights=args.det_base, data_yaml=yaml_path)
+        elif not args.det_build_only:
+            train_detector(base_weights=args.det_base, data_yaml=yaml_path, epochs=args.epochs)
+        return
 
     if args.speed and "jaad" in args.datasets:
         raise SystemExit("Do not mix PIE OBD speed with JAAD (JAAD has no speed sensor). Use --datasets pie --speed.")

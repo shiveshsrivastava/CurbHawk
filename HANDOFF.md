@@ -24,43 +24,26 @@ Large raw assets are symlinked from the original project (no disk duplication, a
 - `yolo11m.pt` → `../pedestrian-crossing-prediction/yolo11m.pt`
 - `.venv-track` → `../pedestrian-crossing-prediction/.venv-track`
 
-### Clean 5-Module Codebase (`src/pcp/`)
+### Clean 4-Module Codebase (`src/pcp/`)
 1. **`src/pcp/dataset.py`**
    - Parses raw PIE and JAAD XMLs directly (`load_pie`, `load_jaad`, cached to `data/cache/*_tracks_v2.pkl`).
    - Enforces strict `PIE_SPLITS` (`set03` test) and `JAAD default` splits (`split_ids/default/`).
    - Fixes the 167 JAAD crossers missing `crossing_point` by falling back to their first `cross_now == 1` frame.
-   - Provides two explicit sampling modes in `build_samples()`:
-     - `"tte"`: Standard academic benchmark (`obs_len=16`, `tte=30..60`, `stride=6`).
-     - `"horizon"`: Sliding-window across full contiguous tracks for live dashcam video—positives are frames currently crossing or starting within `horizon=60` frames (with a `horizon + 15` buffer), and negatives are sampled across the *entire* non-crossing track.
-   - `ensure_frame_cache()` decodes only the unique `end_frame` images needed for `--visual` (resized to `180x320` JPEGs in `data/frame_cache/`), avoiding full-video frame dumps.
-   - `load_bg_flow()` computes & caches per-frame upper-frame 3-DOF similarity optical flow `(tx, ty, bg_scale)` via `cv2.estimateAffinePartial2D` (`RANSAC`) for all unique pedestrian frames (`data/cache/bg_flow_v3.pkl`), and `_track_neighbor_features()` computes 3-D crowd density, nearest-neighbor distance, and group lateral velocity (`obs_nbr`).
+   - Provides `"tte"` and `"horizon"` sliding-window sampling in `build_samples()`, `ensure_frame_cache()` (`end_frame` JPEGs), `load_bg_flow()` (3-DOF `(tx, ty, bg_scale)` in `bg_flow_v3.pkl`), and shared `neighbor_summary()` / `_track_neighbor_features()`.
 
-2. **`src/pcp/features.py`**
-   - `normalize_boxes()`, `boxes_to_motion(..., rich=True)` (14-D scale-invariant & smoothed trajectory features), and `ego_context_features()` (10-D affine looming-compensated flow subtracting `(tx + bg_scale*(cx-0.5), ty + bg_scale*(cy-0.5), bg_scale*h)`, 4-frame smoothed `ec_dx4`, raw `(tx, ty, bg_scale)`, and crowd neighbor features).
+2. **`src/pcp/model.py` (Features + TrajFusionNet)**
+   - Feature math: `normalize_boxes()`, `boxes_to_motion(..., rich=True)` (14-D scale-invariant & smoothed trajectory features), and `ego_context_features()` (10-D affine looming-compensated flow + crowd neighbor features).
+   - **`TrajPredictor`** (`poly_traj=True`), **`SequenceAttentionModule` (SAM)**, **`VisualAttentionModule` (VAM)** (frozen `ResNet18` or `MobileNetV3-Small` + `6x6` `traj_heatmaps` + `LKABlock` + `forward_crops`), and **`TrajFusionNet`** (`forward_mobile` removes `grid_sample` for clean ONNX export).
 
-3. **`src/pcp/model.py` (TrajFusionNet-inspired)**
-   - **`TrajPredictor`**: Lightweight 1-layer Transformer encoder + MLP head (`poly_traj=True`) anchored to a 6-frame smoothed constant-velocity extrapolation plus a 2-term `[t, t^2]` quadratic residual (`8` coeffs instead of `120` unconstrained offsets, preventing S-bends/hooks); preserves `poly_traj=False` compatibility.
-   - **`SequenceAttentionModule` (SAM)**: 2-layer Transformer encoder over `[observed + predicted]` trajectory sequence with positional & observed/predicted segment embeddings + attention pooling.
-   - **`VisualAttentionModule` (VAM, enabled via `--visual`)**: Frozen ImageNet `ResNet18` (`conv1..layer3`, always `.eval()`) over `96x96` GPU-cropped local pedestrian+curb ROIs (`crop_ped_context`) concatenated with `6x6` spatial coverage maps (`traj_heatmaps`) of observed and predicted boxes, fused via `LKABlock` + `AttnPool` and added via a zero-initialized residual gate (`z_sam + tanh(vis_gate) * z_vam`).
-   - **`TrajFusionNet`**: Fuses SAM (and gated VAM when enabled, passing `pred_boxes_norm.detach()` to both SAM and VAM so classification loss never warps trajectories) into a crossing logit + predicted future boxes; `VisualAttentionModule` supports both raw `imgs` (`infer.py`) and precomputed `vis_feats` (`train.py`).
+3. **`src/pcp/train.py`**
+   - Trains `TrajFusionNet` (`tte`/`horizon`, `--visual` with `ensure_vis_feat_cache`, `--vis-backbone resnet18|mobilenet_v3_small`, logit temperature calibration `_calibrate_logits`, low-RAM `num_workers=0`).
+   - Also supports `--det` / `--det-eval-only` / `--det-build-only` to build the strided 1-class (`person`) JAAD dataset (`data/det_jaad`, excluding `people` crowd frames) and fine-tune `yolo26n.pt` into `checkpoints/yolo26n_jaad.pt`.
 
-4. **`src/pcp/train.py`**
-   - Unified AMP-accelerated training & evaluation loop (`BCEWithLogitsLoss` + `5.0 * SmoothL1` trajectory loss + `2.0` acceleration smoothness regularization, random horizontal flip `_random_hflip` including signed flow/neighbor channels, feature jitter for `--visual`, `num_workers=0` to stay low-RAM on 14 GiB hosts).
-   - `ensure_vis_feat_cache()` precomputes frozen `ResNet18` `(256, 6, 6)` `fp16` ROI features once per split into `data/feat_cache/*.f16` memmap files, cutting `--visual` training from `656.7s` (~11 min) to `172.0s` cold / `~99s` warm.
-   - Fits bounded logit temperature scaling (`_calibrate_logits` -> `cal_temp`, `cal_bias`) on `val` before tuning `thr` (`--fbeta`, default `1.0`) and `thr_f05`.
-   - For `--visual`, trains with an 8-epoch SAM-only warmup (`skip_vam=True`) and separate VAM regularization (`lr * 0.3`, `weight_decay=1e-2`, `Dropout(0.4)`).
-   - Blocks `--speed` when `jaad` is included so real/fake speeds are never mixed, and saves self-contained checkpoints (`state_dict`, `cfg`, `speed_mean`, `speed_std`, `thr`, `thr_f05`, `cal_temp`, `cal_bias`).
+4. **`src/pcp/infer.py`**
+   - Single-pass, zero-lookahead streaming (`OnlinePredictor`) over video files, camera indices, or RTSP URLs: `frame_bg_flow`, YOLO+ByteTrack, causal box smoothing (`k=5`), causal `_frame_neighbors`, `TrajFusionNet`, `cal_temp`/`cal_bias`, causal EMA (`--ema 0.35`), and rendering with FPS/latency stats.
+   - Also supports `--export` (`export_trajfusion_onnx`, `export_detector_onnx`) to export self-contained ONNX models and verify `< 1e-4` parity + ORT CPU latency.
 
-5. **`src/pcp/infer.py`**
-   - Implements `OnlinePredictor` for single-pass, zero-lookahead streaming over video files, camera indices, or RTSP URLs: runs `frame_bg_flow`, YOLO+ByteTrack (`yolo11m.pt` or fine-tuned `checkpoints/yolo26n_jaad.pt`), causal box smoothing (`k=5`), causal per-frame neighbor context (`_frame_neighbors`), `TrajFusionNet` inference, `cal_temp`/`cal_bias`, causal EMA (`--ema 0.35`), and rendering in one pass per frame, logging `streaming_fps` and per-stage latency in the output `.json`.
-
-6. **`src/pcp/train_det.py`**
-   - Builds a strided 1-class (`person`) JAAD detection dataset (`data/det_jaad`, excluding `people` crowd frames since PIE omits ~41% of sidewalk pedestrians) and fine-tunes `yolo26n.pt` (`2.39M` params, `5.4 MB` stripped, `5.4 GFLOPs`) into `checkpoints/yolo26n_jaad.pt`, comparing precision/recall/mAP against stock `yolo26n.pt`.
-
-7. **`src/pcp/export_mobile.py`**
-   - Exports calibrated `TrajFusionNet` (`forward_mobile` with pre-cropped `96x96` ROIs, zero `grid_sample`) and `yolo26n_jaad` to self-contained ONNX (`export/mobile/`), verifying `< 1e-4` PyTorch vs ONNX Runtime parity and CPU latency.
-
-8. **`tests/test_pipeline.py`**
+5. **`tests/test_pipeline.py`**
    - 15 unit and smoke tests covering `tte` vs `horizon` sampling, frame gaps, 8-D/14-D/10-D features, SAM + ResNet18/MobileNetV3-Small VAM + `forward_mobile` parity, `_calibrate_logits`, `_random_hflip`, `_smooth_probs`, `_resolve_threshold`, causal `_smooth_boxes`, `_frame_neighbors` parity, `_boxes_to_yolo_lines`, `export_trajfusion_onnx`, and `train_model` roundtrip.
 
 ---
