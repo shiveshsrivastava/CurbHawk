@@ -13,7 +13,7 @@ Clean, lightweight rebuild inspired by **TrajFusionNet** ([arXiv:2508.19866](htt
 ## Quickstart
 
 ```bash
-# Run unit & smoke tests (13 tests)
+# Run unit & smoke tests (14 tests)
 PYTHONPATH=src .venv-track/bin/python tests/test_pipeline.py
 
 # Fast SAM-only benchmark (PIE + JAAD, TTE 30-60)
@@ -28,7 +28,10 @@ PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie jaad --samplin
 # PIE-only with real OBD speed
 PYTHONPATH=src .venv-track/bin/python -m pcp.train --datasets pie --sampling horizon --speed
 
-# Streaming inference on video or camera (e.g. "0" / rtsp://) using saved checkpoint (--f05 for cleaner live alerts)
+# Fine-tune mobile 1-class YOLO26n detector on JAAD pedestrians (~5.4 MB weights, 0.825 mAP50 test)
+PYTHONPATH=src .venv-track/bin/python -m pcp.train_det --epochs 20
+
+# Streaming inference on video or camera (e.g. "0" / rtsp://) using saved checkpoints (--f05 for cleaner live alerts)
 PYTHONPATH=src .venv-track/bin/python -m pcp.infer data/video/set03/video_0015.mp4 \
-    --ckpt checkpoints/trajfusion_pie_jaad_horizon.pt --start 140 --seconds 30 --f05
+    --ckpt checkpoints/trajfusion_pie_jaad_horizon_vis.pt --detector checkpoints/yolo26n_jaad.pt --start 140 --seconds 30 --f05
 ```

@@ -6,6 +6,7 @@ from pcp.features import boxes_to_motion, ego_context_features, normalize_boxes
 from pcp.infer import _frame_neighbors, _resolve_threshold, _smooth_boxes, _smooth_probs
 from pcp.model import TrajFusionNet
 from pcp.train import _calibrate_logits, _random_hflip, train_model
+from pcp.train_det import _boxes_to_yolo_lines
 
 
 def _make_track(n=120, crossing=1, event_frame=90, gap_at=None, cross_start=None):
@@ -199,6 +200,16 @@ def test_frame_neighbors_matches_offline_batch():
     assert np.allclose(on1[1:], off1[1:], atol=1e-6)
     solo, _ = _frame_neighbors({1: t1.boxes[0]}, {}, 0, (1920, 1080))
     assert np.allclose(solo[1], np.array([0.0, 1.0, 0.0], dtype=np.float32))
+
+
+def test_boxes_to_yolo_lines_clip_and_norm():
+    boxes = np.array([[-10.0, 200.0, 190.0, 400.0], [100.0, 100.0, 100.0, 200.0]], dtype=np.float32)
+    lines = _boxes_to_yolo_lines(boxes, img_w=1000, img_h=1000)
+    assert len(lines) == 1
+    cls, cx, cy, w, h = lines[0].split()
+    assert cls == "0"
+    assert np.isclose(float(cx), 0.095) and np.isclose(float(cy), 0.3)
+    assert np.isclose(float(w), 0.19) and np.isclose(float(h), 0.2)
 
 
 if __name__ == "__main__":
