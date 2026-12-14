@@ -267,6 +267,15 @@ def _resolve_threshold(ckpt: dict, thr_override: float | None = None, use_f05: b
     return float(ckpt["thr"])
 
 
+def _state_label(p: float, thr: float) -> str:
+    """Map calibrated crossing probability into explicit UI confidence tiers."""
+    if p >= thr:
+        return "CROSS"
+    if p >= 0.65 * thr:
+        return "WATCH"
+    return "SAFE"
+
+
 def _color(p: float) -> tuple[int, int, int]:
     return (0, int(255 * min(1.0, 2.0 * (1.0 - p))), int(255 * min(1.0, 2.0 * p)))
 
@@ -289,8 +298,8 @@ def _draw_annotations(
             continue
         col = _color(p)
         cv2.rectangle(frame_out, (x1, y1), (x2, y2), col, 3 if p >= thr else 2)
-        cv2.putText(frame_out, f"id{tid} {p:.2f}", (x1, max(y1 - 6, 18)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, col, 2, cv2.LINE_AA)
+        cv2.putText(frame_out, f"id{tid} {_state_label(p, thr)} {p:.2f}", (x1, max(y1 - 6, 18)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2, cv2.LINE_AA)
         pb = step_res.pred_paths[tid]
         pts = [(int(0.5 * (x1 + x2)), int(0.5 * (y1 + y2)))] + [
             (int(0.5 * (pb[idx, 0] + pb[idx, 2]) * width), int(0.5 * (pb[idx, 1] + pb[idx, 3]) * out_h))

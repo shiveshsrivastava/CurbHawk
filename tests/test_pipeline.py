@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 from pcp.dataset import Track, _build_neighbor_lookup, _track_neighbor_features, build_samples
-from pcp.infer import _frame_neighbors, _resolve_threshold, _smooth_boxes, _smooth_probs, export_trajfusion_onnx
+from pcp.infer import _frame_neighbors, _resolve_threshold, _smooth_boxes, _smooth_probs, _state_label, export_trajfusion_onnx
 from pcp.model import TrajFusionNet, boxes_to_motion, crop_ped_context, ego_context_features, normalize_boxes
 from pcp.train import _boxes_to_yolo_lines, _calibrate_logits, _random_hflip, train_model
 
@@ -180,6 +180,13 @@ def test_resolve_threshold():
     assert _resolve_threshold(ckpt, use_f05=True) == 0.64
     assert _resolve_threshold(ckpt, thr_override=0.50, use_f05=True) == 0.50
     assert _resolve_threshold({"thr": 0.32}, use_f05=True) == 0.32
+
+
+def test_state_label():
+    assert _state_label(0.10, 0.70) == "SAFE"
+    assert _state_label(0.50, 0.70) == "WATCH"
+    assert _state_label(0.70, 0.70) == "CROSS"
+    assert _state_label(0.92, 0.70) == "CROSS"
 
 
 def test_causal_smooth_boxes_zero_lookahead():
