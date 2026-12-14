@@ -80,26 +80,23 @@ def export_trajfusion_onnx(ckpt_path: Path, out_dir: Path) -> dict:
     inputs = _make_sample_inputs(cfg, batch=2)
     use_vis = bool(cfg.get("use_visual", False))
     in_names = ["obs_boxes_norm", "obs_flow", "obs_nbr"] + (["roi_crops"] if use_vis else [])
-    dyn = {n: {0: "batch"} for n in in_names}
-    dyn["prob"] = {0: "batch"}
-    dyn["pred_boxes_norm"] = {0: "batch"}
+    b_dim = torch.export.Dim("batch", min=1, max=256)
+    dyn_shapes = tuple({0: b_dim} for _ in inputs)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     onnx_path = out_dir / f"{ckpt_path.stem}.onnx"
-    # Export with external data disabled so deployment ships a single portable .onnx file
+    # Export with dynamo torch.export and save single portable file (no .onnx.data sidecar)
     torch.onnx.export(
         wrapper,
         inputs,
         str(onnx_path),
         input_names=in_names,
         output_names=["prob", "pred_boxes_norm"],
-        dynamic_axes=dyn,
-        opset_version=18,
-        dynamo=False,
+        dynamic_shapes=dyn_shapes,
+        dynamo=True,
     )
     model_onnx = onnx.load(str(onnx_path))
     onnx.checker.check_model(model_onnx)
-    # Re-save single-file if any external weights were written
     onnx.save_model(model_onnx, str(onnx_path), save_as_external_data=False)
 
     with torch.no_grad():

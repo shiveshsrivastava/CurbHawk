@@ -24,7 +24,7 @@ import numpy as np
 import torch
 from ultralytics import YOLO
 
-from .dataset import frame_bg_flow
+from .dataset import frame_bg_flow, neighbor_summary
 from .features import normalize_boxes
 from .model import TrajFusionNet
 
@@ -65,26 +65,11 @@ def _frame_neighbors(
         cur_feats[tid] = (cx, cy, h, dcx)
         next_prev[tid] = (cx, frame_idx)
 
-    out: dict[int, np.ndarray] = {}
-    for tid, (cxi, cyi, hi, _) in cur_feats.items():
-        vec = np.array([0.0, 1.0, 0.0], dtype=np.float32)
-        if len(cur_feats) > 1:
-            dists, dxs = [], []
-            cnt = 0
-            for pid, (px, py, _, pdx) in cur_feats.items():
-                if pid == tid:
-                    continue
-                d = float(np.hypot(px - cxi, py - cyi)) / hi
-                dists.append(d)
-                if d <= 3.5:
-                    cnt += 1
-                    dxs.append(pdx)
-            if dists:
-                vec[0] = min(cnt, 5) / 5.0
-                vec[1] = min(min(dists), 5.0) / 5.0
-                if dxs:
-                    vec[2] = float(np.tanh(np.mean(dxs) * 4.0))
-        out[tid] = vec
+    peers = [(tid, cxi, cyi, hi, dcx) for tid, (cxi, cyi, hi, dcx) in cur_feats.items()]
+    out = {
+        tid: neighbor_summary(tid, cxi, cyi, hi, peers)
+        for tid, (cxi, cyi, hi, _) in cur_feats.items()
+    }
     return out, next_prev
 
 

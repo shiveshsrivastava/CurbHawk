@@ -236,36 +236,6 @@ def crop_ped_context(
     )
 
 
-def render_gpu_overlay(
-    imgs: torch.Tensor,
-    obs_boxes_norm: torch.Tensor,
-    pred_boxes_norm: torch.Tensor,
-) -> torch.Tensor:
-    """Paint observed (ch +1 green) and predicted (ch +0 red) box masks onto (B, 3, H, W) images."""
-    B, _, H, W = imgs.shape
-    ys = torch.linspace(0.0, 1.0, H, device=imgs.device, dtype=imgs.dtype).view(1, 1, H, 1)
-    xs = torch.linspace(0.0, 1.0, W, device=imgs.device, dtype=imgs.dtype).view(1, 1, 1, W)
-
-    def _box_mask(boxes: torch.Tensor) -> torch.Tensor:
-        # Subsample up to 6 boxes along the trajectory for clean, fast rendering
-        step = max(1, boxes.shape[1] // 6)
-        b = boxes[:, ::step, :].clamp(0.0, 1.0)  # (B, K, 4)
-        x1, y1, x2, y2 = [b[..., i].view(B, -1, 1, 1) for i in range(4)]
-        inside = (xs >= x1) & (xs <= x2) & (ys >= y1) & (ys <= y2)
-        # Keep box perimeter (eroded check) for crisp overlay without hiding background
-        pad_x, pad_y = 2.0 / W, 2.0 / H
-        inner = (xs >= x1 + pad_x) & (xs <= x2 - pad_x) & (ys >= y1 + pad_y) & (ys <= y2 - pad_y)
-        border = (inside & ~inner).any(dim=1, keepdim=True).to(imgs.dtype)
-        return border
-
-    obs_mask = _box_mask(obs_boxes_norm)
-    pred_mask = _box_mask(pred_boxes_norm)
-    out = imgs.clone()
-    out[:, 1:2] = torch.maximum(out[:, 1:2], obs_mask)   # green for observed
-    out[:, 0:1] = torch.maximum(out[:, 0:1], pred_mask)  # red for predicted
-    return out
-
-
 def traj_heatmaps(
     obs_c: torch.Tensor,
     pred_c: torch.Tensor,

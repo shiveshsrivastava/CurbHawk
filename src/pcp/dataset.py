@@ -290,6 +290,35 @@ def _build_neighbor_lookup(
     return by_vf
 
 
+def neighbor_summary(
+    self_id: object,
+    cxi: float,
+    cyi: float,
+    hi: float,
+    peers: list[tuple[object, float, float, float, float]],
+) -> np.ndarray:
+    """Summarize nearby pedestrians for one track: [group_density, min_dist_norm, group_dx_norm]."""
+    vec = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+    if not peers or len(peers) <= 1:
+        return vec
+    dists, dxs = [], []
+    cnt = 0
+    for pid, px, py, _, pdx in peers:
+        if pid == self_id:
+            continue
+        d = float(np.hypot(px - cxi, py - cyi)) / hi
+        dists.append(d)
+        if d <= 3.5:
+            cnt += 1
+            dxs.append(pdx)
+    if dists:
+        vec[0] = min(cnt, 5) / 5.0
+        vec[1] = min(min(dists), 5.0) / 5.0
+        if dxs:
+            vec[2] = float(np.tanh(np.mean(dxs) * 4.0))
+    return vec
+
+
 def _track_neighbor_features(
     t: Track,
     by_vf: dict[tuple[str, int], list[tuple[str, float, float, float, float]]],
@@ -306,25 +335,8 @@ def _track_neighbor_features(
     h = np.maximum((b[:, 3] - b[:, 1]) / h_img, 1e-3)
     for i, fr in enumerate(t.frames.tolist()):
         peers = by_vf.get((t.video_key, fr))
-        if not peers or len(peers) <= 1:
-            continue
-        hi = float(h[i])
-        cxi, cyi = float(cx[i]), float(cy[i])
-        dists, dxs = [], []
-        cnt = 0
-        for pid, px, py, _, pdx in peers:
-            if pid == t.ped_id:
-                continue
-            d = float(np.hypot(px - cxi, py - cyi)) / hi
-            dists.append(d)
-            if d <= 3.5:
-                cnt += 1
-                dxs.append(pdx)
-        if dists:
-            out[i, 0] = min(cnt, 5) / 5.0
-            out[i, 1] = min(min(dists), 5.0) / 5.0
-            if dxs:
-                out[i, 2] = float(np.tanh(np.mean(dxs) * 4.0))
+        if peers and len(peers) > 1:
+            out[i] = neighbor_summary(t.ped_id, float(cx[i]), float(cy[i]), float(h[i]), peers)
     return out
 
 
@@ -497,30 +509,3 @@ def ensure_frame_cache(
                 cv2.imwrite(str(vdir / f"{f:06d}.jpg"), small, [cv2.IMWRITE_JPEG_QUALITY, 90])
         cap.release()
     return cache_root
-
-
-def draw_trajectory_overlay(
-    img_bgr: np.ndarray,
-    obs_boxes: np.ndarray,
-    pred_boxes: np.ndarray,
-    src_wh: tuple[int, int] = (IMG_W, IMG_H),
-) -> np.ndarray:
-    """TrajFusionNet VAM representation: overlay observed (green) and predicted (red) boxes."""
-    out = img_bgr.copy()
-    H, W = out.shape[:2]
-    sx, sy = W / src_wh[0], H / src_wh[1]
-
-    def _draw_seq(boxes: np.ndarray, color: tuple[int, int, int], step: int = 3):
-        pts = []
-        for i, b in enumerate(boxes):
-            x1, y1, x2, y2 = int(b[0] * sx), int(b[1] * sy), int(b[2] * sx), int(b[3] * sy)
-            cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
-            pts.append((cx, cy))
-            if i % step == 0 or i == len(boxes) - 1:
-                cv2.rectangle(out, (x1, y1), (x2, y2), color, 1)
-        for p0, p1 in zip(pts[:-1], pts[1:]):
-            cv2.line(out, p0, p1, color, 2)
-
-    _draw_seq(obs_boxes, (0, 220, 0), step=5)
-    _draw_seq(pred_boxes, (0, 0, 240), step=6)
-    return out

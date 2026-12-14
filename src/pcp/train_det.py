@@ -218,6 +218,15 @@ def train_detector(
     return ckpt_out
 
 
+def _det_metrics(m) -> dict[str, float]:
+    return {
+        "precision": float(m.box.mp),
+        "recall": float(m.box.mr),
+        "map50": float(m.box.map50),
+        "map50_95": float(m.box.map),
+    }
+
+
 def evaluate_detector(
     ckpt_out: Path = Path("checkpoints/yolo26n_jaad.pt"),
     base_weights: str = "yolo26n.pt",
@@ -238,18 +247,8 @@ def evaluate_detector(
     summary = {
         "base_weights": base_weights,
         "ckpt": str(ckpt_out),
-        "test_finetuned": {
-            "precision": float(m_ft.box.mp),
-            "recall": float(m_ft.box.mr),
-            "map50": float(m_ft.box.map50),
-            "map50_95": float(m_ft.box.map),
-        },
-        "test_baseline_person": {
-            "precision": float(m_base.box.mp),
-            "recall": float(m_base.box.mr),
-            "map50": float(m_base.box.map50),
-            "map50_95": float(m_base.box.map),
-        },
+        "test_finetuned": _det_metrics(m_ft),
+        "test_baseline_person": _det_metrics(m_base),
     }
     results_out.parent.mkdir(parents=True, exist_ok=True)
     results_out.write_text(json.dumps(summary, indent=2))

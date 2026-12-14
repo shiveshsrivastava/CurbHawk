@@ -90,9 +90,9 @@ Large raw assets are symlinked from the original project (no disk duplication, a
     - `test_pie`: `AUC = 0.898`, `F1 = 0.791`, `P = 0.766`, `R = 0.818`, `Acc = 0.804`, `ADE = 11.7 px`
     - `test_jaad`: `AUC = 0.932`, `F1 = 0.827`, `P = 0.734`, `R = 0.947`, `Acc = 0.805`, `ADE = 17.2 px`
     - `test_jaad_beh`: `AUC = 0.840`, `F1 = 0.918`, `P = 0.892`, `R = 0.947`, `Acc = 0.855`, `ADE = 21.0 px`
-  - **Mobile ONNX Export (`export/mobile/manifest.json`):**
-    - `trajfusion_pie_jaad_horizon_mbv3.onnx`: **`1.56 MB`**, `5.96e-8` max parity diff vs PyTorch, **`1.38 ms`** (`B=1`) / **`2.34 ms`** (`B=4`) on ORT CPU.
-    - `yolo26n_jaad_640.onnx`: **`9.35 MB`**, **`13.53 ms`** (`B=1`) on ORT CPU.
+  - **Mobile ONNX Export (`export/mobile/manifest.json`, `dynamo=True`):**
+    - `trajfusion_pie_jaad_horizon_mbv3.onnx`: **`2.23 MB`**, `1.19e-7` max parity diff vs PyTorch, **`1.23 ms`** (`B=1`) / **`1.87 ms`** (`B=4`) on ORT CPU.
+    - `yolo26n_jaad_640.onnx`: **`9.35 MB`**, `0.8256` `mAP@50` on `JAAD test` (`0.8255` PT), `13.5–18.1 ms` (`B=1`) on ORT CPU.
   - **PIE-only Horizon (`--datasets pie`, pre-14D): no speed vs `--speed` (OBD):**
     - Without speed (`trajfusion_pie_horizon`): `test_pie AUC = 0.891`, `F1 = 0.786` (`test_jaad AUC = 0.869`)
     - With OBD speed (`trajfusion_pie_horizon_spd`): `test_pie AUC = 0.904`, `F1 = 0.800` (`test_jaad AUC = 0.857`)
@@ -102,7 +102,7 @@ Large raw assets are symlinked from the original project (no disk duplication, a
 - **Single-Pass Streaming Video Inference (`pcp.infer` with poly_traj + affine looming VAM `--ema 0.35 --f05`, `thr=0.72`):**
   - `yolo11m.pt` (`38.8 MB` + ResNet18): JAAD straight `22.5%` (`29.43 FPS`), JAAD turn `20.6%` (`28.98 FPS`), NYC `16.1%` (`33.35 FPS`)
   - `yolo26n_jaad.pt` (`5.4 MB` + ResNet18): JAAD straight `21.3%` (`922` preds at `29.85 FPS`, recovers dark-SUV crosser `id42 0.92`), JAAD turn `19.5%` (`2,404` preds at `31.24 FPS`), NYC `17.5%` (`1,501` preds at **`36.35 FPS`**, `7.85 ms` track)
-  - **All-mobile (`yolo26n_jaad.pt` `5.4 MB` + `horizon_mbv3.pt` `1.4 MB`):** JAAD straight `20.9%` (`922` preds, `27.92 FPS`), NYC **`15.4%`** (`1,501` preds at **`34.91 FPS`**)
+  - **All-mobile (`yolo26n_jaad.pt` `5.4 MB` + `horizon_mbv3.pt` `1.4 MB`):** JAAD straight `20.9%` (`922` preds, `27.92 FPS`), JAAD turn `13.4%` (`2,404` preds, `30.10 FPS`), NYC **`15.4%`** (`1,501` preds at **`34.91 FPS`**)
 
 ---
 
