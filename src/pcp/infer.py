@@ -41,15 +41,15 @@ def _track_people(video: Path, start_f: int, n_frames: int, detector: str, conf:
     cap = cv2.VideoCapture(str(video))
     cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
     tracks = defaultdict(lambda: ([], []))
-    flow_by_frame: dict[int, tuple[float, float]] = {}
+    flow_by_frame: dict[int, tuple[float, float, float]] = {}
     prev_g = None
     for i in range(n_frames):
         ok, img = cap.read()
         if not ok:
             break
         f = start_f + i
-        prev_g, dx, dy = frame_bg_flow(prev_g, img)
-        flow_by_frame[f] = (dx, dy)
+        prev_g, tx, ty, sc = frame_bg_flow(prev_g, img)
+        flow_by_frame[f] = (tx, ty, sc)
         res = det.track(img, persist=True, classes=[0], conf=conf, tracker="bytetrack.yaml", verbose=False)[0]
         if res.boxes.id is None:
             continue
@@ -140,7 +140,7 @@ def run_inference(
                 keys.append((tid, int(fr[j])))
                 win_boxes.append(sb[j - obs_len + 1 : j + 1])
                 if use_ctx:
-                    win_flows.append([flow_by_frame.get(int(f), (0.0, 0.0)) for f in fr[j - obs_len + 1 : j + 1]])
+                    win_flows.append([flow_by_frame.get(int(f), (0.0, 0.0, 0.0)) for f in fr[j - obs_len + 1 : j + 1]])
                     win_nbrs.append(nbr_by_tid[tid][j - obs_len + 1 : j + 1])
 
     probs, pred_paths = {}, {}

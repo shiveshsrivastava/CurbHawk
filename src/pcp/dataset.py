@@ -62,7 +62,7 @@ class SampleBatch:
     video_key: list[str]
     video_path: list[str]
     end_frame: np.ndarray   # (N,) int32
-    obs_flow: np.ndarray | None = None  # (N, L, 2) float32 normalized bg (dx, dy)/frame
+    obs_flow: np.ndarray | None = None  # (N, L, 3) float32 normalized bg (dx, dy, scale)/frame
     obs_nbr: np.ndarray | None = None   # (N, L, 3) float32 [cnt, min_dist, nbr_dx]
 
     def __len__(self) -> int:
@@ -183,26 +183,35 @@ def load_tracks(dataset: str, cache_dir: str | Path = "data/cache") -> list[Trac
     return tracks
 
 
-def frame_bg_flow(prev_g: np.ndarray | None, img_bgr: np.ndarray) -> tuple[np.ndarray, float, float]:
-    """Compute normalized upper-frame background optical flow (dx, dy) from BGR frame."""
-    g = cv2.resize(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA)[:55]
-    dx, dy = 0.0, 0.0
+def frame_bg_flow(prev_g: np.ndarray | None, img_bgr: np.ndarray) -> tuple[np.ndarray, float, float, float]:
+    """Estimate upper-frame background (tx, ty, scale_rate) via similarity RANSAC."""
+    g = cv2.resize(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA)[:60]
+    tx, ty, sc = 0.0, 0.0, 0.0
     if prev_g is not None:
-        pts = cv2.goodFeaturesToTrack(prev_g, 48, 0.02, 8)
+        pts = cv2.goodFeaturesToTrack(prev_g, 80, 0.02, 8)
         if pts is not None:
             nxt, st, _ = cv2.calcOpticalFlowPyrLK(prev_g, g, pts, None)
             okp = st.ravel() == 1
-            if okp.any():
-                dx = float(np.median(nxt[okp, 0, 0] - pts[okp, 0, 0])) / 160.0
-                dy = float(np.median(nxt[okp, 0, 1] - pts[okp, 0, 1])) / 90.0
-    return g, dx, dy
+            if int(okp.sum()) >= 6:
+                p0 = pts[okp, 0] / np.array([160.0, 90.0], dtype=np.float32) - 0.5
+                p1 = nxt[okp, 0] / np.array([160.0, 90.0], dtype=np.float32) - 0.5
+                M, _ = cv2.estimateAffinePartial2D(p0, p1, method=cv2.RANSAC, ransacReprojThreshold=0.005)
+                if M is not None:
+                    tx = float(np.clip(M[0, 2], -0.1, 0.1))
+                    ty = float(np.clip(M[1, 2], -0.1, 0.1))
+                    sc = float(np.clip(np.hypot(M[0, 0], M[1, 0]) - 1.0, -0.05, 0.05))
+                else:
+                    d = p1 - p0
+                    tx = float(np.clip(np.median(d[:, 0]), -0.1, 0.1))
+                    ty = float(np.clip(np.median(d[:, 1]), -0.1, 0.1))
+    return g, tx, ty, sc
 
 
 def _video_bg_flow(args: tuple[str, str, list[int]]) -> tuple[str, np.ndarray, np.ndarray]:
-    """Compute normalized upper-frame background optical flow (dx, dy) for requested frames."""
+    """Compute normalized upper-frame background affine flow (tx, ty, scale) for requested frames."""
     vk, vpath_str, needed = args
     if not needed:
-        return vk, np.zeros(0, np.int32), np.zeros((0, 2), np.float32)
+        return vk, np.zeros(0, np.int32), np.zeros((0, 3), np.float32)
     need_set = set(needed)
     decode_set = need_set | {f - 1 for f in need_set if f > 0}
     last = max(need_set)
@@ -220,20 +229,20 @@ def _video_bg_flow(args: tuple[str, str, list[int]]) -> tuple[str, np.ndarray, n
         ok, img = cap.retrieve()
         if not ok:
             continue
-        g, dx, dy = frame_bg_flow(prev_g if f == prev_f + 1 else None, img)
+        g, tx, ty, sc = frame_bg_flow(prev_g if f == prev_f + 1 else None, img)
         if f in need_set:
             out_f.append(f)
-            out_uv.append((dx, dy))
+            out_uv.append((tx, ty, sc))
         prev_f, prev_g = f, g
     cap.release()
-    return vk, np.asarray(out_f, np.int32), np.asarray(out_uv, np.float32).reshape(-1, 2)
+    return vk, np.asarray(out_f, np.int32), np.asarray(out_uv, np.float32).reshape(-1, 3)
 
 
 def load_bg_flow(
     tracks: list[Track],
     video_root: str | Path = "data/video",
-    cache_path: str | Path = "data/cache/bg_flow_v2.pkl",
-    workers: int = 4,
+    cache_path: str | Path = "data/cache/bg_flow_v3.pkl",
+    workers: int = 8,
 ) -> dict[str, tuple[np.ndarray, np.ndarray]]:
     """Load or compute cached per-frame background optical flow for all track frames."""
     cache = Path(cache_path)
@@ -358,9 +367,9 @@ def build_samples(
         nbr_t = _track_neighbor_features(t, by_vf)
         if flow_lookup is not None:
             fmap = flow_lookup.get(t.video_key, {})
-            fl_t = np.asarray([fmap.get(int(fr), (0.0, 0.0)) for fr in t.frames], dtype=np.float32)
+            fl_t = np.asarray([fmap.get(int(fr), (0.0, 0.0, 0.0)) for fr in t.frames], dtype=np.float32)
         else:
-            fl_t = np.zeros((len(t.frames), 2), dtype=np.float32)
+            fl_t = np.zeros((len(t.frames), 3), dtype=np.float32)
 
         if sampling == "tte":
             ev = t.event_frame if t.event_frame >= 0 else int(t.frames[-1])
@@ -431,7 +440,7 @@ def build_samples(
             video_key=[],
             video_path=[],
             end_frame=np.zeros(0, np.int32),
-            obs_flow=np.zeros((0, obs_len, 2), np.float32),
+            obs_flow=np.zeros((0, obs_len, 3), np.float32),
             obs_nbr=np.zeros((0, obs_len, 3), np.float32),
         )
     return SampleBatch(

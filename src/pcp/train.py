@@ -42,7 +42,7 @@ class WindowDataset(Dataset):
         self.fut_mask = torch.from_numpy(batch.fut_mask)
         sp = (batch.obs_speed - speed_mean) / max(speed_std, 1e-6)
         self.obs_speed = torch.from_numpy(sp).float()
-        fl = batch.obs_flow if batch.obs_flow is not None else np.zeros((*batch.obs_boxes.shape[:2], 2), np.float32)
+        fl = batch.obs_flow if batch.obs_flow is not None else np.zeros((*batch.obs_boxes.shape[:2], 3), np.float32)
         nb = batch.obs_nbr if batch.obs_nbr is not None else np.zeros((*batch.obs_boxes.shape[:2], 3), np.float32)
         self.obs_flow = torch.from_numpy(fl).float()
         self.obs_nbr = torch.from_numpy(nb).float()
@@ -143,7 +143,7 @@ def concat_batches(batches: list[SampleBatch]) -> SampleBatch:
         video_path=[p for b in batches for p in b.video_path],
         end_frame=np.concatenate([b.end_frame for b in batches]),
         obs_flow=np.concatenate([
-            b.obs_flow if b.obs_flow is not None else np.zeros((*b.obs_boxes.shape[:2], 2), np.float32)
+            b.obs_flow if b.obs_flow is not None else np.zeros((*b.obs_boxes.shape[:2], 3), np.float32)
             for b in batches
         ]),
         obs_nbr=np.concatenate([

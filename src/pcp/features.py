@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 
 from .dataset import IMG_H, IMG_W
 
@@ -47,21 +48,40 @@ def ego_context_features(
     flow: torch.Tensor,
     nbr: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """(B, T, 4) boxes + (B, T, 2) bg flow + optional (B, T, 3) neighbors -> (B, T, 4 or 7)."""
+    """(B, T, 4) boxes + (B, T, 3) bg [tx, ty, scale] + optional (B, T, 3) neighbors -> (B, T, 7 or 10)."""
+    if flow.shape[-1] == 2:
+        flow = F.pad(flow, (0, 1))
     cx = 0.5 * (boxes_norm[..., 0] + boxes_norm[..., 2])
     cy = 0.5 * (boxes_norm[..., 1] + boxes_norm[..., 3])
     h = (boxes_norm[..., 3] - boxes_norm[..., 1]).clamp_min(1e-4)
     dcx = torch.zeros_like(cx)
     dcy = torch.zeros_like(cy)
+    dh = torch.zeros_like(h)
     if boxes_norm.shape[1] > 1:
         dcx[:, 1:] = cx[:, 1:] - cx[:, :-1]
         dcy[:, 1:] = cy[:, 1:] - cy[:, :-1]
-        dcx[:, 0], dcy[:, 0] = dcx[:, 1], dcy[:, 1]
-    # Ego-compensated velocity normalized by pedestrian height
-    ec_dx = torch.tanh(((dcx - flow[..., 0]) / h) * 2.0) * 0.25
-    ec_dy = torch.tanh(((dcy - flow[..., 1]) / h) * 2.0) * 0.25
-    bg_s = torch.tanh(flow * 20.0) * 0.25
-    out = torch.cat([ec_dx.unsqueeze(-1), ec_dy.unsqueeze(-1), bg_s], dim=-1)
+        dh[:, 1:] = h[:, 1:] - h[:, :-1]
+        dcx[:, 0], dcy[:, 0], dh[:, 0] = dcx[:, 1], dcy[:, 1], dh[:, 1]
+
+    # Perspective static-world motion at (cx, cy, h) under camera translation + forward looming
+    static_dx = flow[..., 0] + flow[..., 2] * (cx - 0.5)
+    static_dy = flow[..., 1] + flow[..., 2] * (cy - 0.5)
+    static_dh = flow[..., 2] * h
+
+    rel_dx_h = (dcx - static_dx) / h
+    ec_dx = torch.tanh(rel_dx_h * 2.0) * 0.25
+    ec_dy = torch.tanh(((dcy - static_dy) / h) * 2.0) * 0.25
+    ec_dh = torch.tanh(((dh - static_dh) / h) * 2.0) * 0.25
+
+    # 4-frame smoothed ego-compensated lateral velocity (removes 1-frame box jitter)
+    if boxes_norm.shape[1] >= 4:
+        sm_dx = F.avg_pool1d(F.pad(rel_dx_h.unsqueeze(1), (3, 0), mode="replicate"), kernel_size=4, stride=1).squeeze(1)
+    else:
+        sm_dx = rel_dx_h
+    ec_dx4 = torch.tanh(sm_dx * 4.0) * 0.25
+
+    bg_s = torch.tanh(flow * flow.new_tensor([20.0, 20.0, 50.0])) * 0.25
+    out = torch.cat([ec_dx.unsqueeze(-1), ec_dy.unsqueeze(-1), ec_dh.unsqueeze(-1), ec_dx4.unsqueeze(-1), bg_s], dim=-1)
     if nbr is not None:
         out = torch.cat([out, nbr], dim=-1)
     return out

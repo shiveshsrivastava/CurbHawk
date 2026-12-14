@@ -33,10 +33,10 @@ Large raw assets are symlinked from the original project (no disk duplication, a
      - `"tte"`: Standard academic benchmark (`obs_len=16`, `tte=30..60`, `stride=6`).
      - `"horizon"`: Sliding-window across full contiguous tracks for live dashcam video—positives are frames currently crossing or starting within `horizon=60` frames (with a `horizon + 15` buffer), and negatives are sampled across the *entire* non-crossing track.
    - `ensure_frame_cache()` decodes only the unique `end_frame` images needed for `--visual` (resized to `180x320` JPEGs in `data/frame_cache/`), avoiding full-video frame dumps.
-   - `load_bg_flow()` computes & caches per-frame upper-frame background optical flow `(bg_dx, bg_dy)` for all unique pedestrian frames (`data/cache/bg_flow_v2.pkl`), and `_track_neighbor_features()` computes 3-D crowd density, nearest-neighbor distance, and group lateral velocity (`obs_nbr`).
+   - `load_bg_flow()` computes & caches per-frame upper-frame 3-DOF similarity optical flow `(tx, ty, bg_scale)` via `cv2.estimateAffinePartial2D` (`RANSAC`) for all unique pedestrian frames (`data/cache/bg_flow_v3.pkl`), and `_track_neighbor_features()` computes 3-D crowd density, nearest-neighbor distance, and group lateral velocity (`obs_nbr`).
 
 2. **`src/pcp/features.py`**
-   - `normalize_boxes()`, `boxes_to_motion(..., rich=True)` (14-D scale-invariant & smoothed trajectory features), and `ego_context_features()` (7-D ego-compensated flow `dcx - bg_dx`, `dcy - bg_dy`, raw flow, and crowd neighbor features).
+   - `normalize_boxes()`, `boxes_to_motion(..., rich=True)` (14-D scale-invariant & smoothed trajectory features), and `ego_context_features()` (10-D affine looming-compensated flow subtracting `(tx + bg_scale*(cx-0.5), ty + bg_scale*(cy-0.5), bg_scale*h)`, 4-frame smoothed `ec_dx4`, raw `(tx, ty, bg_scale)`, and crowd neighbor features).
 
 3. **`src/pcp/model.py` (TrajFusionNet-inspired)**
    - **`TrajPredictor`**: Lightweight 1-layer Transformer encoder + MLP head (`poly_traj=True`) anchored to a 6-frame smoothed constant-velocity extrapolation plus a 2-term `[t, t^2]` quadratic residual (`8` coeffs instead of `120` unconstrained offsets, preventing S-bends/hooks); preserves `poly_traj=False` compatibility.
@@ -62,30 +62,30 @@ Large raw assets are symlinked from the original project (no disk duplication, a
 ## 3. Current Verification Status
 
 - **Unit & smoke tests (`tests/test_pipeline.py`):** 11/11 passing (`PYTHONPATH=src .venv-track/bin/python tests/test_pipeline.py`).
-- **Caches:** `data/frame_cache/` (`end_frame` JPEGs), `data/feat_cache/` (memmapped `fp16` `ResNet18` `(256, 6, 6)` ROI features), and `data/cache/bg_flow_v2.pkl` (370 clips upper-frame optical flow) built and reused automatically.
+- **Caches:** `data/frame_cache/` (`end_frame` JPEGs), `data/feat_cache/` (memmapped `fp16` `ResNet18` `(256, 6, 6)` ROI features), and `data/cache/bg_flow_v3.pkl` (370 clips upper-frame `(tx, ty, bg_scale)` flow) built and reused automatically.
 - **Trained Checkpoints & Benchmarks (`results/*.json`):**
   - **TTE SAM-only (`trajfusion_pie_jaad_tte`, 8-D baseline):**
     - `val_auc = 0.859`, `thr = 0.34`, `val_ade = 45.3 px`
     - `test_pie`: `AUC = 0.934`, `F1 = 0.785`, `P = 0.750`, `R = 0.823`, `ADE = 48.9 px`
     - `test_jaad`: `AUC = 0.820`, `F1 = 0.361`, `P = 0.254`, `R = 0.624`, `ADE = 47.1 px`
     - `test_jaad_beh`: `AUC = 0.690`, `F1 = 0.611`, `P = 0.599`, `R = 0.624`, `ADE = 51.9 px`
-  - **Horizon SAM-only (`trajfusion_pie_jaad_horizon`, 14-D + poly_traj + ego flow + neighbor context + hflip + calibration, 66.1s):**
-    - `val_auc = 0.911`, `thr = 0.42`, `val_ade = 13.4 px`
-    - `test_pie`: `AUC = 0.889`, `F1 = 0.786`, `P = 0.780`, `R = 0.793`, `ADE = 11.8 px`
-    - `test_jaad`: `AUC = 0.915`, `F1 = 0.826`, `P = 0.758`, `R = 0.907`, `ADE = 17.5 px`
-    - `test_jaad_beh`: `AUC = 0.773`, `F1 = 0.899`, `P = 0.891`, `R = 0.907`, `ADE = 21.8 px`
-  - **Horizon SAM+VAM (`trajfusion_pie_jaad_horizon_vis`, memmapped ResNet18 + poly_traj + 8-ep SAM warmup + ego flow + neighbor context + calibration, 140.9s):**
-    - `val_auc = 0.922`, `thr = 0.30`, `thr_f05 = 0.66`, `val_ade = 13.0 px`
-    - `test_pie`: `AUC = 0.897`, `F1 = 0.795`, `P = 0.741`, `R = 0.859`, `Acc = 0.800`, `ADE = 11.6 px`
-    - `test_jaad`: `AUC = 0.920`, `F1 = 0.812`, `P = 0.713`, `R = 0.944`, `Acc = 0.786`, `ADE = 16.9 px`
-    - `test_jaad_beh`: `AUC = 0.809`, `F1 = 0.915`, `P = 0.888`, `R = 0.944`, `Acc = 0.849`, `ADE = 21.0 px`
+  - **Horizon SAM-only (`trajfusion_pie_jaad_horizon`, 14-D + poly_traj + 10-D affine looming flow + neighbor context + hflip + calibration, 95.5s):**
+    - `val_auc = 0.918`, `thr = 0.42`, `thr_f05 = 0.66`, `val_ade = 13.2 px`
+    - `test_pie`: `AUC = 0.893`, `F1 = 0.784`, `P = 0.786`, `R = 0.781`, `Acc = 0.805`, `ADE = 11.4 px`
+    - `test_jaad`: `AUC = 0.926`, `F1 = 0.839`, `P = 0.782`, `R = 0.906`, `Acc = 0.829`, `ADE = 17.1 px`
+    - `test_jaad_beh`: `AUC = 0.816`, `F1 = 0.903`, `P = 0.900`, `R = 0.906`, `Acc = 0.832`, `ADE = 21.3 px`
+  - **Horizon SAM+VAM (`trajfusion_pie_jaad_horizon_vis`, memmapped ResNet18 + poly_traj + 8-ep SAM warmup + 10-D affine looming flow + neighbor context + calibration, 142.6s):**
+    - `val_auc = 0.924`, `thr = 0.36`, `thr_f05 = 0.72`, `val_ade = 13.4 px`
+    - `test_pie`: `AUC = 0.910`, `F1 = 0.809`, `P = 0.779`, `R = 0.840`, `Acc = 0.820`, `ADE = 11.6 px`
+    - `test_jaad`: `AUC = 0.939`, `F1 = 0.854`, `P = 0.785`, `R = 0.937`, `Acc = 0.843`, `ADE = 17.1 px`
+    - `test_jaad_beh`: `AUC = 0.827`, `F1 = 0.916`, `P = 0.896`, `R = 0.937`, `Acc = 0.852`, `ADE = 21.1 px`
   - **PIE-only Horizon (`--datasets pie`, pre-14D): no speed vs `--speed` (OBD):**
     - Without speed (`trajfusion_pie_horizon`): `test_pie AUC = 0.891`, `F1 = 0.786` (`test_jaad AUC = 0.869`)
     - With OBD speed (`trajfusion_pie_horizon_spd`): `test_pie AUC = 0.904`, `F1 = 0.800` (`test_jaad AUC = 0.857`)
-- **Video Inference (`pcp.infer` with poly_traj VAM `--ema 0.35 --f05`, `thr=0.66`):**
-  - JAAD straight (`jaad/video_0251.mp4`, 7s): **`25.0%`** flagged (`id74 0.93`, `id101 0.98`, clean straight paths)
-  - JAAD ego-turning (`jaad/video_0223.mp4`, 14s): **`19.7%`** flagged (`0.19–0.21` left curb, `0.96–0.99` crossers, zero bent lines)
-  - External NYC sidewalk (`nyc_downtown_1080p.webm`, 30s): **`21.0%`** flagged (down from `50.1% / 70.7%` in v1)
+- **Video Inference (`pcp.infer` with poly_traj + affine looming VAM `--ema 0.35 --f05`, `thr=0.72`):**
+  - JAAD straight (`jaad/video_0251.mp4`, 7s): **`22.4%`** flagged (`id74 0.94`, `id101 0.99`, sidewalk pedestrians `0.09–0.46`)
+  - JAAD ego-turning (`jaad/video_0223.mp4`, 14s): **`20.8%`** flagged
+  - External NYC sidewalk (`nyc_downtown_1080p.webm`, 30s): **`17.6%`** flagged (down from `21.0%` prior and `50.1% / 70.7%` in v1; static sidewalk `id61`/`id83` stay green during forward acceleration)
 
 ---
 

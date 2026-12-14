@@ -73,7 +73,7 @@ def test_trajfusion_sam_and_vam_shapes_and_grads():
         obs_len=16, pred_len=30, use_speed=False, use_visual=True,
         rich_motion=True, use_context=True, poly_traj=True,
     )
-    fl = torch.randn(4, 16, 2) * 0.01
+    fl = torch.randn(4, 16, 3) * 0.01
     nb = torch.rand(4, 16, 3)
     logit_skip, _ = m_vis(obs, skip_vam=True, obs_flow=fl, obs_nbr=nb)
     assert logit_skip.shape == (4,)
@@ -94,9 +94,20 @@ def test_motion_features_shape():
     b = torch.rand(3, 16, 4)
     assert boxes_to_motion(b).shape == (3, 16, 8)
     assert boxes_to_motion(b, rich=True).shape == (3, 16, 14)
-    fl = torch.zeros(3, 16, 2)
+    fl = torch.zeros(3, 16, 3)
     nb = torch.zeros(3, 16, 3)
-    assert ego_context_features(b, fl, nb).shape == (3, 16, 7)
+    assert ego_context_features(b, fl, nb).shape == (3, 16, 10)
+    # Static pedestrian under pure forward looming: dcx = alpha*(cx-0.5), dh = alpha*h -> ec_dx = ec_dh = 0
+    alpha = 0.01
+    cx = torch.full((1, 16), 0.8)
+    h = 0.2 * torch.pow(1.0 + alpha, torch.arange(16, dtype=torch.float32)).unsqueeze(0)
+    cx_seq = 0.5 + (cx - 0.5) * torch.pow(1.0 + alpha, torch.arange(16, dtype=torch.float32)).unsqueeze(0)
+    # Linearized static step matching discrete frame diff
+    static_b = torch.stack([cx_seq - 0.05, torch.full_like(cx_seq, 0.4), cx_seq + 0.05, 0.4 + h], dim=-1)
+    fl_s = torch.zeros(1, 16, 3)
+    fl_s[:, :, 2] = alpha
+    ctx = ego_context_features(static_b, fl_s)
+    assert ctx[0, 5:, 0].abs().max() < 0.01 and ctx[0, 5:, 2].abs().max() < 0.01
 
 
 def test_calibrate_logits_returns_valid_params():
