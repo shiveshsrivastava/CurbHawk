@@ -1,4 +1,4 @@
-# Pedestrian Crossing Prediction (`pcp`)
+# CurbHawk — Pedestrian Crossing Prediction
 
 Lightweight, real-time pedestrian crossing intent & future trajectory prediction inspired by **TrajFusionNet** ([arXiv:2508.19866](https://arxiv.org/abs/2508.19866)), using affine ego-motion compensation (`tx, ty, bg_scale`), ByteTrack tracking, and mobile ONNX export.
 
