@@ -1,14 +1,6 @@
 # Pedestrian Crossing Prediction (`pcp`)
 
-Lightweight, real-time pedestrian crossing intent & future trajectory prediction inspired by **TrajFusionNet** ([arXiv:2508.19866](https://arxiv.org/abs/2508.19866)).
-
-- **4-file codebase (`src/pcp/`):**
-  - `dataset.py` — PIE & JAAD XML loader, strict session/clip splits, 3-DOF background optical flow (`tx, ty, bg_scale`), neighbor context.
-  - `model.py` — Scale-normalized & looming-compensated features, `TrajPredictor` (smooth quadratic path), `SAM`, `VAM` (`ResNet18` or `MobileNetV3-Small`), `TrajFusionNet`.
-  - `train.py` — Trains crossing prediction (`tte` / `horizon` / `--visual`) and 1-class `YOLO26n` dashcam pedestrian detection (`--det`).
-  - `infer.py` — Single-pass, zero-lookahead streaming inference (`--f05`, camera/file/RTSP) and ONNX export (`--export`).
-
----
+Lightweight, real-time pedestrian crossing intent & future trajectory prediction inspired by **TrajFusionNet** ([arXiv:2508.19866](https://arxiv.org/abs/2508.19866)), using affine ego-motion compensation (`tx, ty, bg_scale`), ByteTrack tracking, and mobile ONNX export.
 
 ## Results Across Driving Cases
 
