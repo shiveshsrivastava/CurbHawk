@@ -89,7 +89,7 @@ python demo/demo.py
 python src/main.py demo
 ```
 
-### 2. Run on Any Video or Webcam
+### 2. Run on Any Video
 
 ```bash
 python src/main.py infer path/to/video.mp4 \
@@ -97,8 +97,6 @@ python src/main.py infer path/to/video.mp4 \
     --detector checkpoints/yolo26n_jaad.pt \
     --f05
 ```
-
-*(Pass `0` instead of a video path to run on a live webcam.)*
 
 ### 3. Run Unit & Smoke Tests (16 Tests)
 

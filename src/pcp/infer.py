@@ -218,15 +218,8 @@ def _draw_annotations(frame_out: np.ndarray, step_res: FrameStepResult, sx: floa
             cv2.circle(frame_out, pts[-1], 4, col, -1)
 
 
-def _open_source(video: Path | str | int) -> tuple[cv2.VideoCapture, str, bool]:
-    s = str(video)
-    if isinstance(video, int) or s.isdigit():
-        return cv2.VideoCapture(int(s)), f"cam{s}", True
-    return cv2.VideoCapture(s), Path(s).stem, s.startswith(("rtsp://", "rtmp://", "http://", "https://"))
-
-
 def run_inference(
-    video: Path | str | int,
+    video: Path,
     ckpt_path: Path,
     start_s: float = 0.0,
     seconds: float = 30.0,
@@ -240,17 +233,17 @@ def run_inference(
     use_f05: bool = False,
 ):
     predictor = OnlinePredictor(ckpt_path, detector, conf, min_h, ema=ema, thr_override=thr_override, use_f05=use_f05)
-    cap, stem, is_live = _open_source(video)
+    cap = cv2.VideoCapture(str(video))
     if not cap.isOpened():
-        raise RuntimeError(f"Could not open video source: {video}")
+        raise RuntimeError(f"Could not open video file: {video}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     fps = 30.0 if (fps <= 1.0 or fps > 120.0) else fps
-    start_f = 0 if is_live else int(start_s * fps)
+    start_f = int(start_s * fps)
     if start_f > 0:
         cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
     max_frames = int(seconds * fps) if seconds > 0 else None
 
-    out_path = out_path or Path(f"results/{stem}_{start_f}_infer.mp4")
+    out_path = out_path or Path(f"results/{Path(video).stem}_{start_f}_infer.mp4")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".raw.mp4")
 
@@ -395,7 +388,7 @@ def export_detector_onnx(det_path: Path, out_dir: Path = Path("export/mobile"), 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("video", nargs="?")
+    ap.add_argument("video", nargs="?", type=Path)
     ap.add_argument("--ckpt", type=Path, required=True)
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--seconds", type=float, default=30.0)
