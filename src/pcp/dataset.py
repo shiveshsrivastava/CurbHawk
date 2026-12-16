@@ -11,7 +11,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-IMG_W, IMG_H, FPS = 1920, 1080, 30
+IMG_W, IMG_H = 1920, 1080
 PIE_SPLITS = {"train": {"set01", "set02", "set04"}, "val": {"set05", "set06"}, "test": {"set03"}}
 CROSS_MAP = {"crossing": 1, "not-crossing": 0, "crossing-irrelevant": 0}
 

@@ -112,12 +112,11 @@ class TrajPredictor(nn.Module):
         d_model: int = 64,
         use_speed: bool = False,
         rich_motion: bool = False,
-        use_context: bool = False,
         poly_traj: bool = False,
     ):
         super().__init__()
-        self.pred_len, self.rich_motion, self.use_context, self.poly_traj = pred_len, rich_motion, use_context, poly_traj
-        in_dim = (14 if rich_motion else 8) + int(use_speed) + (10 if use_context else 0)
+        self.pred_len, self.rich_motion, self.poly_traj = pred_len, rich_motion, poly_traj
+        in_dim = (14 if rich_motion else 8) + int(use_speed)
         self.in_proj = nn.Linear(in_dim, d_model)
         self.pos = nn.Parameter(torch.randn(1, obs_len, d_model) * 0.02)
         enc_layer = nn.TransformerEncoderLayer(d_model, 4, 128, 0.1, "gelu", batch_first=True, norm_first=True)
@@ -129,18 +128,10 @@ class TrajPredictor(nn.Module):
             self.register_buffer("poly_basis", torch.stack([t, t * t], dim=0))
             self.register_buffer("step_idx", torch.arange(1, pred_len + 1, dtype=torch.float32).view(1, pred_len, 1))
 
-    def forward(
-        self,
-        obs_boxes_norm: torch.Tensor,
-        obs_speed_norm: torch.Tensor | None = None,
-        obs_flow: torch.Tensor | None = None,
-        obs_nbr: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    def forward(self, obs_boxes_norm: torch.Tensor, obs_speed_norm: torch.Tensor | None = None) -> torch.Tensor:
         x = boxes_to_motion(obs_boxes_norm, rich=self.rich_motion)
         if obs_speed_norm is not None:
             x = torch.cat([x, obs_speed_norm], dim=-1)
-        if self.use_context:
-            x = _append_context(x, obs_boxes_norm, obs_flow, obs_nbr)
         h = self.enc(self.in_proj(x) + self.pos[:, : x.shape[1]])
         if self.poly_traj:
             L = obs_boxes_norm.shape[1]
@@ -263,7 +254,6 @@ class VisualAttentionModule(nn.Module):
 
     def __init__(self, d_model: int = 64, pretrained: bool = True, backbone: str = "resnet18"):
         super().__init__()
-        self.backbone_name = backbone
         feat_ch = vis_feat_channels(backbone)
         if backbone == "resnet18":
             rn = resnet18(weights=ResNet18_Weights.DEFAULT if pretrained else None)
@@ -320,11 +310,9 @@ class TrajFusionNet(nn.Module):
         dropout: float = 0.2,
     ):
         super().__init__()
-        self.obs_len, self.pred_len, self.use_speed = obs_len, pred_len, use_speed
-        self.use_visual, self.rich_motion, self.use_context = use_visual, rich_motion, use_context
-        self.poly_traj, self.vis_backbone = poly_traj, vis_backbone
+        self.use_speed, self.use_context, self.poly_traj = use_speed, use_context, poly_traj
 
-        self.traj_pred = TrajPredictor(obs_len, pred_len, d_model, use_speed, rich_motion, False, poly_traj)
+        self.traj_pred = TrajPredictor(obs_len, pred_len, d_model, use_speed, rich_motion, poly_traj)
         self.sam = SequenceAttentionModule(obs_len, pred_len, d_model, use_speed, rich_motion, use_context)
         self.vam = VisualAttentionModule(d_model, pretrained_vis, vis_backbone) if use_visual else None
         self.vis_norm = nn.LayerNorm(d_model) if use_visual else None
