@@ -11,12 +11,10 @@ dependencies = [
     "opencv-python",
     "ultralytics",
     "lap",
-    "onnx",
-    "onnxruntime",
-    "onnxscript",
 ]
 
 [project.optional-dependencies]
+export = ["onnx", "onnxruntime", "onnxscript"]
 dev = ["pytest"]
 
 [build-system]

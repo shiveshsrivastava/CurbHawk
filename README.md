@@ -120,7 +120,8 @@ python src/main.py train --datasets pie --sampling pcpa --visual --vis-backbone 
 # Fine-tune 1-class YOLO26n pedestrian detector on JAAD
 python src/main.py train --det --epochs 20
 
-# Export mobile ONNX models and verify numerical parity
+# Export mobile ONNX models and verify numerical parity (requires Python <=3.14 + optional ONNX packages)
+pip install onnx onnxruntime onnxscript
 PYTHONPATH=src python -m pcp.infer --export \
     --ckpt checkpoints/trajfusion_pie_jaad_horizon_mbv3.pt \
     --detector checkpoints/yolo26n_jaad.pt

@@ -5,6 +5,3 @@ scikit-learn
 opencv-python
 ultralytics
 lap
-onnx
-onnxruntime
-onnxscript

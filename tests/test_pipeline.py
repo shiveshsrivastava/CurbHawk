@@ -171,6 +171,12 @@ def test_boxes_to_yolo_lines_clip_and_norm():
 
 
 def test_export_trajfusion_onnx_parity():
+    try:
+        import onnx  # noqa: F401
+        import onnxruntime  # noqa: F401
+    except ImportError:
+        print("SKIP test_export_trajfusion_onnx_parity (optional onnx/onnxruntime not installed)")
+        return
     cfg = {"obs_len": 16, "pred_len": 30, "use_speed": False, "use_visual": True, "rich_motion": True, "use_context": True, "poly_traj": True, "vis_backbone": "mobilenet_v3_small"}
     net = TrajFusionNet(**cfg, pretrained_vis=False).eval()
     ckpt = {"state_dict": net.state_dict(), "cfg": cfg, "thr": 0.4, "thr_f05": 0.7, "cal_temp": 1.5, "cal_bias": 0.1}
