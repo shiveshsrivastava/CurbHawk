@@ -19,7 +19,8 @@
 │       └── infer.py     # Causal streaming inference, overlay rendering, ONNX export
 ├── demo/
 │   ├── demo.py          # Out-of-the-box demo script
-│   └── sample_jaad_0251.mp4
+│   ├── sample_jaad_0251.mp4
+│   └── sample_jaad_0223.mp4
 ├── data/                # Dataset instructions & cache placeholder (optional for demo)
 ├── checkpoints/         # Pre-trained weights (trajfusion_pie_jaad_horizon_mbv3.pt, yolo26n_jaad.pt)
 ├── results/             # Generated annotated video & JSON outputs
@@ -81,11 +82,13 @@ Both lightweight pre-trained checkpoints (`6.6 MB` total) are included in `check
 
 ### 1. Run the Quick Demo (Out of the Box, No Datasets Required)
 
-Runs person detection, tracking, and crossing prediction on [demo/sample_jaad_0251.mp4](demo/sample_jaad_0251.mp4) using the pre-trained checkpoints in `checkpoints/`:
+Runs person detection, tracking, and crossing prediction on [demo/sample_jaad_0251.mp4](demo/sample_jaad_0251.mp4) (or the turning clip [demo/sample_jaad_0223.mp4](demo/sample_jaad_0223.mp4)) using the pre-trained checkpoints in `checkpoints/`:
 
 ```bash
 python demo/demo.py
-# Or equivalently via the unified entry point:
+# Try the second sample clip (ego vehicle turning):
+python demo/demo.py --video demo/sample_jaad_0223.mp4 --out results/demo_turning.mp4
+# Or run via the unified entry point:
 python src/main.py demo
 ```
 
