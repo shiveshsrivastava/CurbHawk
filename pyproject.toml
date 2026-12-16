@@ -3,7 +3,18 @@ name = "pcp"
 version = "0.2.0"
 description = "Simple, fast pedestrian crossing prediction inspired by TrajFusionNet (SAM + VAM)"
 requires-python = ">=3.10"
-dependencies = ["numpy", "torch", "scikit-learn", "opencv-python", "ultralytics"]
+dependencies = [
+    "numpy",
+    "torch",
+    "torchvision",
+    "scikit-learn",
+    "opencv-python",
+    "ultralytics",
+    "lap",
+    "onnx",
+    "onnxruntime",
+    "onnxscript",
+]
 
 [project.optional-dependencies]
 dev = ["pytest"]

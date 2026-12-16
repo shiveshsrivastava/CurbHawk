@@ -1,13 +1,4 @@
-"""Single-pass zero-lookahead streaming dashcam inference from a TrajFusionNet checkpoint.
-
-Never retrains at inference time. Uses YOLO11 + ByteTrack for person tracking, causal box
-smoothing, 3-DOF affine background flow compensation, and TrajFusionNet in a single online
-pass (supporting video files, webcams, and RTSP streams).
-
-Example:
-    PYTHONPATH=src .venv-track/bin/python -m pcp.infer data/video/set03/video_0015.mp4 \
-        --ckpt checkpoints/trajfusion_pie_jaad_horizon_vis.pt --start 140 --seconds 30 --f05
-"""
+"""Single-pass zero-lookahead streaming dashcam inference and ONNX export."""
 
 from __future__ import annotations
 
@@ -30,20 +21,6 @@ from .dataset import frame_bg_flow, neighbor_summary
 from .model import TrajFusionNet, normalize_boxes
 
 
-def _smooth_boxes(boxes: np.ndarray, k: int = 5, causal: bool = True) -> np.ndarray:
-    """Smooth (T, 4) boxes with causal (zero-lookahead) or centered moving average."""
-    if k <= 1 or len(boxes) < 2:
-        return boxes
-    out = np.empty_like(boxes)
-    for j in range(len(boxes)):
-        if causal:
-            lo, hi = max(0, j - k + 1), j + 1
-        else:
-            lo, hi = max(0, j - k // 2), min(len(boxes), j + k // 2 + 1)
-        out[j] = boxes[lo:hi].mean(0)
-    return out
-
-
 def _frame_neighbors(
     boxes_by_tid: dict[int, np.ndarray],
     prev_cx_by_tid: dict[int, tuple[float, int]],
@@ -55,23 +32,11 @@ def _frame_neighbors(
     cur_feats: dict[int, tuple[float, float, float, float]] = {}
     next_prev: dict[int, tuple[float, int]] = {}
     for tid, b in boxes_by_tid.items():
-        cx = 0.5 * float(b[0] + b[2]) / w
-        cy = 0.5 * float(b[1] + b[3]) / h_img
-        h = max(float(b[3] - b[1]) / h_img, 1e-3)
-        dcx = 0.0
-        if tid in prev_cx_by_tid:
-            pcx, pf = prev_cx_by_tid[tid]
-            dt = max(frame_idx - pf, 1)
-            dcx = (cx - pcx) / (dt * h)
-        cur_feats[tid] = (cx, cy, h, dcx)
-        next_prev[tid] = (cx, frame_idx)
-
-    peers = [(tid, cxi, cyi, hi, dcx) for tid, (cxi, cyi, hi, dcx) in cur_feats.items()]
-    out = {
-        tid: neighbor_summary(tid, cxi, cyi, hi, peers)
-        for tid, (cxi, cyi, hi, _) in cur_feats.items()
-    }
-    return out, next_prev
+        cx, cy, h = 0.5 * float(b[0] + b[2]) / w, 0.5 * float(b[1] + b[3]) / h_img, max(float(b[3] - b[1]) / h_img, 1e-3)
+        dcx = (cx - prev_cx_by_tid[tid][0]) / (max(frame_idx - prev_cx_by_tid[tid][1], 1) * h) if tid in prev_cx_by_tid else 0.0
+        cur_feats[tid], next_prev[tid] = (cx, cy, h, dcx), (cx, frame_idx)
+    peers = [(tid, *vals) for tid, vals in cur_feats.items()]
+    return {tid: neighbor_summary(tid, *vals[:3], peers) for tid, vals in cur_feats.items()}, next_prev
 
 
 @dataclass
@@ -114,31 +79,40 @@ class OnlinePredictor:
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
         self.ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
         self.cfg = self.ckpt["cfg"]
+        if self.cfg.get("use_speed"):
+            raise ValueError("Checkpoints trained with --speed (OBD speed) are not supported in live video inference.")
         self.obs_len = int(self.cfg["obs_len"])
-        self.use_context = bool(self.cfg.get("use_context", False))
-        self.use_visual = bool(self.cfg.get("use_visual", False))
-        self.cal_temp = float(self.ckpt.get("cal_temp", 1.0))
-        self.cal_bias = float(self.ckpt.get("cal_bias", 0.0))
+        self.use_context, self.use_visual = bool(self.cfg.get("use_context", False)), bool(self.cfg.get("use_visual", False))
+        self.cal_temp, self.cal_bias = float(self.ckpt.get("cal_temp", 1.0)), float(self.ckpt.get("cal_bias", 0.0))
         self.thr = _resolve_threshold(self.ckpt, thr_override=thr_override, use_f05=use_f05)
+        self.conf, self.min_h, self.smooth_k, self.ema = conf, min_h, max(1, smooth_k), ema
 
-        self.conf = conf
-        self.min_h = min_h
-        self.smooth_k = max(1, smooth_k)
-        self.ema = ema
-
-        self.model = TrajFusionNet(**self.cfg).to(self.device).eval()
+        self.model = TrajFusionNet(**self.cfg, pretrained_vis=False).to(self.device).eval()
         self.model.load_state_dict(self.ckpt["state_dict"])
         self.det = YOLO(detector)
-
         self._prev_gray: np.ndarray | None = None
         self._tracks: dict[int, _TrackBuffer] = {}
         self.total_tracks_seen = 0
 
-    def _prune_stale(self, frame_idx: int):
-        ttl = max(self.obs_len * 4, 60)
-        stale = [tid for tid, st in self._tracks.items() if frame_idx - st.last_frame > ttl]
-        for tid in stale:
-            del self._tracks[tid]
+    def _update_track_obs(self, tid: int, box: np.ndarray, frame_idx: int, cur_flow: tuple[float, float, float]) -> np.ndarray:
+        st = self._tracks.get(tid)
+        if st is None:
+            self.total_tracks_seen += 1
+            st = _TrackBuffer(
+                frame_idx, deque(maxlen=self.smooth_k), deque(maxlen=self.obs_len),
+                deque(maxlen=self.obs_len), deque(maxlen=self.obs_len),
+            )
+            self._tracks[tid] = st
+        elif frame_idx != st.last_frame + 1:
+            for q in (st.raw_hist, st.box_hist, st.flow_hist, st.nbr_hist):
+                q.clear()
+            st.ema = None
+        st.last_frame = frame_idx
+        st.raw_hist.append(box)
+        sb = np.mean(st.raw_hist, axis=0, dtype=np.float32)
+        st.box_hist.append(sb)
+        st.flow_hist.append(cur_flow)
+        return sb
 
     @torch.no_grad()
     def step(self, img_bgr: np.ndarray, frame_idx: int) -> FrameStepResult:
@@ -154,43 +128,16 @@ class OnlinePredictor:
         t1 = time.perf_counter()
         out.flow_ms = (t1 - t0) * 1000.0
 
-        res = self.det.track(
-            img_bgr, persist=True, classes=[0], conf=self.conf, tracker="bytetrack.yaml", verbose=False
-        )[0]
+        res = self.det.track(img_bgr, persist=True, classes=[0], conf=self.conf, tracker="bytetrack.yaml", verbose=False)[0]
         t2 = time.perf_counter()
         out.track_ms = (t2 - t1) * 1000.0
 
         if res.boxes.id is not None:
-            tids = res.boxes.id.int().tolist()
-            raw_boxes = res.boxes.xyxy.cpu().numpy().astype(np.float32)
             prev_cx_map: dict[int, tuple[float, int]] = {}
-            for tid, box in zip(tids, raw_boxes):
-                st = self._tracks.get(tid)
-                if st is None:
-                    self.total_tracks_seen += 1
-                    st = _TrackBuffer(
-                        last_frame=frame_idx,
-                        raw_hist=deque(maxlen=self.smooth_k),
-                        box_hist=deque(maxlen=self.obs_len),
-                        flow_hist=deque(maxlen=self.obs_len),
-                        nbr_hist=deque(maxlen=self.obs_len),
-                    )
-                    self._tracks[tid] = st
-                elif frame_idx != st.last_frame + 1:
-                    # Frame gap: reset causal windows so EMA & trajectories stay contiguous
-                    st.raw_hist.clear()
-                    st.box_hist.clear()
-                    st.flow_hist.clear()
-                    st.nbr_hist.clear()
-                    st.ema = None
-                st.last_frame = frame_idx
-                st.raw_hist.append(box)
-                sb = np.mean(st.raw_hist, axis=0, dtype=np.float32)
-                st.box_hist.append(sb)
-                st.flow_hist.append(cur_flow)
-                out.boxes[tid] = sb
-                if st.prev_cx is not None:
-                    prev_cx_map[tid] = st.prev_cx
+            for tid, box in zip(res.boxes.id.int().tolist(), res.boxes.xyxy.cpu().numpy().astype(np.float32)):
+                out.boxes[tid] = self._update_track_obs(tid, box, frame_idx, cur_flow)
+                if self._tracks[tid].prev_cx is not None:
+                    prev_cx_map[tid] = self._tracks[tid].prev_cx
 
             if self.use_context and out.boxes:
                 nbr_vecs, next_prev = _frame_neighbors(out.boxes, prev_cx_map, frame_idx, (w_img, h_img))
@@ -199,9 +146,8 @@ class OnlinePredictor:
                     self._tracks[tid].prev_cx = next_prev[tid]
 
             ready_tids, win_boxes, win_flows, win_nbrs = [], [], [], []
-            for tid in out.boxes:
+            for tid, sb in out.boxes.items():
                 st = self._tracks[tid]
-                sb = out.boxes[tid]
                 if len(st.box_hist) == self.obs_len and float(sb[3] - sb[1]) >= self.min_h:
                     ready_tids.append(tid)
                     win_boxes.append(np.stack(st.box_hist))
@@ -211,83 +157,45 @@ class OnlinePredictor:
 
             if ready_tids:
                 t3 = time.perf_counter()
-                obs_t = normalize_boxes(
-                    torch.from_numpy(np.stack(win_boxes)).to(self.device), img_w=w_img, img_h=h_img
-                )
-                flow_t = (
-                    torch.from_numpy(np.asarray(win_flows, dtype=np.float32)).to(self.device)
-                    if self.use_context else None
-                )
-                nbr_t = (
-                    torch.from_numpy(np.asarray(win_nbrs, dtype=np.float32)).to(self.device)
-                    if self.use_context else None
-                )
+                obs_t = normalize_boxes(torch.from_numpy(np.stack(win_boxes)).to(self.device), img_w=w_img, img_h=h_img)
+                flow_t = torch.from_numpy(np.asarray(win_flows, dtype=np.float32)).to(self.device) if self.use_context else None
+                nbr_t = torch.from_numpy(np.asarray(win_nbrs, dtype=np.float32)).to(self.device) if self.use_context else None
                 imgs_t = None
                 if self.use_visual:
                     rgb = cv2.cvtColor(cv2.resize(img_bgr, (320, 180), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
-                    one_img = torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1))).to(self.device).float() / 255.0
-                    imgs_t = one_img.unsqueeze(0).expand(len(ready_tids), -1, -1, -1)
+                    imgs_t = (torch.from_numpy(np.ascontiguousarray(rgb.transpose(2, 0, 1))).to(self.device).float() / 255.0).unsqueeze(0).expand(len(ready_tids), -1, -1, -1)
 
                 with torch.amp.autocast("cuda", enabled=(self.device == "cuda")):
                     logits, pb = self.model(obs_t, None, imgs_t, obs_flow=flow_t, obs_nbr=nbr_t)
                 raw_p = torch.sigmoid(logits.float() / self.cal_temp + self.cal_bias).cpu().numpy()
                 pb_arr = pb.float().cpu().numpy()
                 for idx, tid in enumerate(ready_tids):
-                    st = self._tracks[tid]
-                    pf = float(raw_p[idx])
+                    st, pf = self._tracks[tid], float(raw_p[idx])
                     st.ema = pf if (self.ema >= 1.0 or st.ema is None) else self.ema * pf + (1.0 - self.ema) * st.ema
-                    out.probs[tid] = st.ema
-                    out.pred_paths[tid] = pb_arr[idx]
+                    out.probs[tid], out.pred_paths[tid] = st.ema, pb_arr[idx]
                 out.model_ms = (time.perf_counter() - t3) * 1000.0
 
-        self._prune_stale(frame_idx)
+        ttl = max(self.obs_len * 4, 60)
+        for tid in [k for k, st in self._tracks.items() if frame_idx - st.last_frame > ttl]:
+            del self._tracks[tid]
         return out
-
-
-def _smooth_probs(keys: list[tuple[int, int]], raw_probs: np.ndarray, alpha: float = 0.35) -> dict[tuple[int, int], float]:
-    """Causal per-track EMA over consecutive-frame probabilities to suppress flicker."""
-    out: dict[tuple[int, int], float] = {}
-    prev_tid, prev_f, ema = None, -1, 0.0
-    for (tid, f), p in zip(keys, raw_probs):
-        pf = float(p)
-        if alpha >= 1.0 or tid != prev_tid or f != prev_f + 1:
-            ema = pf
-        else:
-            ema = alpha * pf + (1.0 - alpha) * ema
-        out[(tid, f)] = ema
-        prev_tid, prev_f = tid, f
-    return out
 
 
 def _resolve_threshold(ckpt: dict, thr_override: float | None = None, use_f05: bool = False) -> float:
     if thr_override is not None:
         return float(thr_override)
-    if use_f05:
-        return float(ckpt.get("thr_f05", ckpt["thr"]))
-    return float(ckpt["thr"])
+    return float(ckpt.get("thr_f05", ckpt["thr"]) if use_f05 else ckpt["thr"])
 
 
 def _state_label(p: float, thr: float) -> str:
-    """Map calibrated crossing probability into explicit UI confidence tiers."""
-    if p >= thr:
-        return "CROSS"
-    if p >= 0.65 * thr:
-        return "WATCH"
-    return "SAFE"
+    return "CROSS" if p >= thr else ("WATCH" if p >= 0.65 * thr else "SAFE")
 
 
 def _color(p: float) -> tuple[int, int, int]:
     return (0, int(255 * min(1.0, 2.0 * (1.0 - p))), int(255 * min(1.0, 2.0 * p)))
 
 
-def _draw_annotations(
-    frame_out: np.ndarray,
-    step_res: FrameStepResult,
-    sx: float,
-    sy: float,
-    min_h: float,
-    thr: float,
-):
+def _draw_annotations(frame_out: np.ndarray, step_res: FrameStepResult, sx: float, sy: float, min_h: float, thr: float):
     out_h, width = frame_out.shape[:2]
     for tid, b in step_res.boxes.items():
         x1, y1, x2, y2 = int(b[0] * sx), int(b[1] * sy), int(b[2] * sx), int(b[3] * sy)
@@ -298,8 +206,7 @@ def _draw_annotations(
             continue
         col = _color(p)
         cv2.rectangle(frame_out, (x1, y1), (x2, y2), col, 3 if p >= thr else 2)
-        cv2.putText(frame_out, f"id{tid} {_state_label(p, thr)} {p:.2f}", (x1, max(y1 - 6, 18)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2, cv2.LINE_AA)
+        cv2.putText(frame_out, f"id{tid} {_state_label(p, thr)} {p:.2f}", (x1, max(y1 - 6, 18)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2, cv2.LINE_AA)
         pb = step_res.pred_paths[tid]
         pts = [(int(0.5 * (x1 + x2)), int(0.5 * (y1 + y2)))] + [
             (int(0.5 * (pb[idx, 0] + pb[idx, 2]) * width), int(0.5 * (pb[idx, 1] + pb[idx, 3]) * out_h))
@@ -312,11 +219,10 @@ def _draw_annotations(
 
 
 def _open_source(video: Path | str | int) -> tuple[cv2.VideoCapture, str, bool]:
-    src_str = str(video)
-    if isinstance(video, int) or src_str.isdigit():
-        return cv2.VideoCapture(int(src_str)), f"cam{src_str}", True
-    is_live = src_str.startswith(("rtsp://", "rtmp://", "http://", "https://"))
-    return cv2.VideoCapture(src_str), Path(src_str).stem, is_live
+    s = str(video)
+    if isinstance(video, int) or s.isdigit():
+        return cv2.VideoCapture(int(s)), f"cam{s}", True
+    return cv2.VideoCapture(s), Path(s).stem, s.startswith(("rtsp://", "rtmp://", "http://", "https://"))
 
 
 def run_inference(
@@ -333,22 +239,12 @@ def run_inference(
     thr_override: float | None = None,
     use_f05: bool = False,
 ):
-    predictor = OnlinePredictor(
-        ckpt_path=ckpt_path,
-        detector=detector,
-        conf=conf,
-        min_h=min_h,
-        ema=ema,
-        thr_override=thr_override,
-        use_f05=use_f05,
-    )
-
+    predictor = OnlinePredictor(ckpt_path, detector, conf, min_h, ema=ema, thr_override=thr_override, use_f05=use_f05)
     cap, stem, is_live = _open_source(video)
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video source: {video}")
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    if fps <= 1.0 or fps > 120.0:
-        fps = 30.0
+    fps = 30.0 if (fps <= 1.0 or fps > 120.0) else fps
     start_f = 0 if is_live else int(start_s * fps)
     if start_f > 0:
         cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
@@ -358,13 +254,9 @@ def run_inference(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_suffix(".raw.mp4")
 
-    vw: cv2.VideoWriter | None = None
-    sx = sy = 1.0
-    all_probs: list[float] = []
-    frames_done = 0
+    vw, sx, sy, all_probs, frames_done = None, 1.0, 1.0, [], 0
     flow_ms_sum = track_ms_sum = model_ms_sum = render_ms_sum = 0.0
     t_loop0 = time.perf_counter()
-
     try:
         while max_frames is None or frames_done < max_frames:
             ok, img = cap.read()
@@ -375,17 +267,13 @@ def run_inference(
                 out_h = int(round(H * width / W / 2)) * 2
                 vw = cv2.VideoWriter(str(tmp), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, out_h))
                 sx, sy = width / W, out_h / H
-
-            f = start_f + frames_done
-            step_res = predictor.step(img, f)
+            step_res = predictor.step(img, start_f + frames_done)
             all_probs.extend(step_res.probs.values())
-
             tr0 = time.perf_counter()
             frame_out = cv2.resize(img, (width, out_h), interpolation=cv2.INTER_AREA)
             _draw_annotations(frame_out, step_res, sx, sy, min_h, predictor.thr)
             vw.write(frame_out)
             render_ms_sum += (time.perf_counter() - tr0) * 1000.0
-
             flow_ms_sum += step_res.flow_ms
             track_ms_sum += step_res.track_ms
             model_ms_sum += step_res.model_ms
@@ -397,28 +285,25 @@ def run_inference(
 
     loop_s = max(time.perf_counter() - t_loop0, 1e-6)
     if tmp.exists():
-        subprocess.run(
-            ["ffmpeg", "-y", "-loglevel", "error", "-i", str(tmp), "-c:v", "libx264",
-             "-pix_fmt", "yuv420p", "-crf", "23", "-movflags", "+faststart", str(out_path)],
-            check=True,
-        )
-        tmp.unlink()
+        if shutil.which("ffmpeg"):
+            try:
+                subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(tmp), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "23", "-movflags", "+faststart", str(out_path)], check=True)
+                tmp.unlink()
+            except subprocess.CalledProcessError:
+                print(f"warning: ffmpeg transcode failed, keeping raw mp4v output at {out_path}")
+                shutil.move(str(tmp), str(out_path))
+        else:
+            print(f"warning: ffmpeg not found, saving raw mp4v output to {out_path}")
+            shutil.move(str(tmp), str(out_path))
 
-    pv = np.asarray(all_probs, dtype=np.float32)
-    denom = max(frames_done, 1)
+    pv, denom = np.asarray(all_probs, dtype=np.float32), max(frames_done, 1)
     stats = {
-        "tracks": predictor.total_tracks_seen,
-        "predictions": int(len(pv)),
-        "frames": frames_done,
-        "threshold": predictor.thr,
-        "share_above_threshold": float((pv >= predictor.thr).mean()) if len(pv) else None,
+        "tracks": predictor.total_tracks_seen, "predictions": int(len(pv)), "frames": frames_done,
+        "threshold": predictor.thr, "share_above_threshold": float((pv >= predictor.thr).mean()) if len(pv) else None,
         "streaming_fps": round(frames_done / loop_s, 2),
         "avg_ms_per_frame": {
-            "total": round(loop_s * 1000.0 / denom, 2),
-            "flow": round(flow_ms_sum / denom, 2),
-            "track": round(track_ms_sum / denom, 2),
-            "model": round(model_ms_sum / denom, 2),
-            "render": round(render_ms_sum / denom, 2),
+            "total": round(loop_s * 1000.0 / denom, 2), "flow": round(flow_ms_sum / denom, 2),
+            "track": round(track_ms_sum / denom, 2), "model": round(model_ms_sum / denom, 2), "render": round(render_ms_sum / denom, 2),
         },
     }
     out_path.with_suffix(".json").write_text(json.dumps(stats, indent=2))
@@ -428,19 +313,20 @@ def run_inference(
 class _MobileTrajWrapper(nn.Module):
     def __init__(self, net: TrajFusionNet, cal_temp: float, cal_bias: float):
         super().__init__()
-        self.net = net
-        self.cal_temp = float(cal_temp)
-        self.cal_bias = float(cal_bias)
+        self.net, self.cal_temp, self.cal_bias = net, float(cal_temp), float(cal_bias)
 
-    def forward(
-        self,
-        obs_boxes_norm: torch.Tensor,
-        obs_flow: torch.Tensor,
-        obs_nbr: torch.Tensor,
-        roi_crops: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, obs_boxes_norm: torch.Tensor, obs_flow: torch.Tensor, obs_nbr: torch.Tensor, roi_crops: torch.Tensor | None = None):
         logit, pred = self.net.forward_mobile(obs_boxes_norm, obs_flow, obs_nbr, roi_crops)
         return torch.sigmoid(logit / self.cal_temp + self.cal_bias), pred
+
+
+def _ort_cpu_ms(sess, feed: dict[str, np.ndarray], iters: int) -> float:
+    for _ in range(5):
+        sess.run(None, feed)
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        sess.run(None, feed)
+    return round((time.perf_counter() - t0) * 1000.0 / iters, 2)
 
 
 def export_trajfusion_onnx(ckpt_path: Path, out_dir: Path = Path("export/mobile")) -> dict:
@@ -468,11 +354,7 @@ def export_trajfusion_onnx(ckpt_path: Path, out_dir: Path = Path("export/mobile"
 
     out_dir.mkdir(parents=True, exist_ok=True)
     onnx_path = out_dir / f"{ckpt_path.stem}.onnx"
-    torch.onnx.export(
-        wrapper, inputs, str(onnx_path),
-        input_names=in_names, output_names=["prob", "pred_boxes_norm"],
-        dynamic_shapes=tuple({0: b_dim} for _ in inputs), dynamo=True,
-    )
+    torch.onnx.export(wrapper, inputs, str(onnx_path), input_names=in_names, output_names=["prob", "pred_boxes_norm"], dynamic_shapes=tuple({0: b_dim} for _ in inputs), dynamo=True)
     model_onnx = onnx.load(str(onnx_path))
     onnx.checker.check_model(model_onnx)
     onnx.save_model(model_onnx, str(onnx_path), save_as_external_data=False)
@@ -482,25 +364,14 @@ def export_trajfusion_onnx(ckpt_path: Path, out_dir: Path = Path("export/mobile"
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     feed = {n: t.numpy() for n, t in zip(in_names, inputs)}
     ort_prob, ort_pred = sess.run(None, feed)
-
-    def _bench(fd: dict[str, np.ndarray], iters: int = 100) -> float:
-        for _ in range(10):
-            sess.run(None, fd)
-        t0 = time.perf_counter()
-        for _ in range(iters):
-            sess.run(None, fd)
-        return (time.perf_counter() - t0) * 1000.0 / iters
-
     return {
-        "onnx": str(onnx_path),
-        "size_mb": round(onnx_path.stat().st_size / 1048576, 3),
+        "onnx": str(onnx_path), "size_mb": round(onnx_path.stat().st_size / 1048576, 3),
         "vis_backbone": cfg.get("vis_backbone", "none" if not use_vis else "resnet18"),
-        "thr": float(ckpt["thr"]),
-        "thr_f05": float(ckpt.get("thr_f05", ckpt["thr"])),
+        "thr": float(ckpt["thr"]), "thr_f05": float(ckpt.get("thr_f05", ckpt["thr"])),
         "max_prob_diff": float(np.max(np.abs(pt_prob.numpy() - ort_prob))),
         "max_pred_diff": float(np.max(np.abs(pt_pred.numpy() - ort_pred))),
-        "cpu_ms_b1": round(_bench({k: v[:1] for k, v in feed.items()}), 2),
-        "cpu_ms_b4": round(_bench({k: np.repeat(v[:1], 4, axis=0) for k, v in feed.items()}), 2),
+        "cpu_ms_b1": _ort_cpu_ms(sess, {k: v[:1] for k, v in feed.items()}, 100),
+        "cpu_ms_b4": _ort_cpu_ms(sess, {k: np.repeat(v[:1], 4, axis=0) for k, v in feed.items()}, 100),
     }
 
 
@@ -516,48 +387,37 @@ def export_detector_onnx(det_path: Path, out_dir: Path = Path("export/mobile"), 
         shutil.move(str(exported), str(dst))
     onnx.checker.check_model(onnx.load(str(dst)))
     sess = ort.InferenceSession(str(dst), providers=["CPUExecutionProvider"])
-    in_name = sess.get_inputs()[0].name
-    dummy = np.random.rand(1, 3, imgsz, imgsz).astype(np.float32)
-    for _ in range(5):
-        sess.run(None, {in_name: dummy})
-    t0 = time.perf_counter()
-    for _ in range(30):
-        sess.run(None, {in_name: dummy})
-    cpu_ms = (time.perf_counter() - t0) * 1000.0 / 30
-    return {"onnx": str(dst), "size_mb": round(dst.stat().st_size / 1048576, 3), "imgsz": imgsz, "cpu_ms_b1": round(cpu_ms, 2)}
+    return {
+        "onnx": str(dst), "size_mb": round(dst.stat().st_size / 1048576, 3), "imgsz": imgsz,
+        "cpu_ms_b1": _ort_cpu_ms(sess, {sess.get_inputs()[0].name: np.random.rand(1, 3, imgsz, imgsz).astype(np.float32)}, 30),
+    }
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("video", nargs="?", help="Video file path, camera index (e.g. 0), or stream URL")
+    ap.add_argument("video", nargs="?")
     ap.add_argument("--ckpt", type=Path, required=True)
     ap.add_argument("--start", type=float, default=0.0)
-    ap.add_argument("--seconds", type=float, default=30.0, help="Seconds to process (<=0 runs full stream)")
+    ap.add_argument("--seconds", type=float, default=30.0)
     ap.add_argument("--detector", default="yolo11m.pt")
     ap.add_argument("--conf", type=float, default=0.4)
     ap.add_argument("--min-h", type=float, default=45.0)
     ap.add_argument("--out", type=Path, default=None)
-    ap.add_argument("--ema", type=float, default=0.35, help="causal prob EMA alpha (1.0 disables smoothing)")
-    ap.add_argument("--thr", type=float, default=None, help="override checkpoint decision threshold")
-    ap.add_argument("--f05", action="store_true", help="use checkpoint val F0.5 threshold for higher precision")
-    ap.add_argument("--export", action="store_true", help="export ckpt & detector to ONNX in export/mobile")
-    ap.add_argument("--imgsz", type=int, default=640, help="ONNX export detector image size")
+    ap.add_argument("--ema", type=float, default=0.35)
+    ap.add_argument("--thr", type=float, default=None)
+    ap.add_argument("--f05", action="store_true")
+    ap.add_argument("--export", action="store_true")
+    ap.add_argument("--imgsz", type=int, default=640)
     args = ap.parse_args()
     if args.export:
         out_dir = args.out or Path("export/mobile")
-        manifest = {
-            "trajfusion": export_trajfusion_onnx(args.ckpt, out_dir),
-            "detector": export_detector_onnx(Path(args.detector), out_dir, imgsz=args.imgsz),
-        }
+        manifest = {"trajfusion": export_trajfusion_onnx(args.ckpt, out_dir), "detector": export_detector_onnx(Path(args.detector), out_dir, imgsz=args.imgsz)}
         (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
         print(json.dumps(manifest, indent=2))
         return
     if not args.video:
         ap.error("video is required unless --export is set")
-    run_inference(
-        args.video, args.ckpt, args.start, args.seconds, args.detector,
-        args.conf, args.min_h, args.out, ema=args.ema, thr_override=args.thr, use_f05=args.f05,
-    )
+    run_inference(args.video, args.ckpt, args.start, args.seconds, args.detector, args.conf, args.min_h, args.out, ema=args.ema, thr_override=args.thr, use_f05=args.f05)
 
 
 if __name__ == "__main__":
