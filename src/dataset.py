@@ -11,7 +11,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-IMG_W, IMG_H = 1920, 1080
+from utils import IMG_H, IMG_W, box_centers_h, frame_bg_flow, neighbor_summary
+
 PIE_SPLITS = {"train": {"set01", "set02", "set04"}, "val": {"set05", "set06"}, "test": {"set03"}}
 CROSS_MAP = {"crossing": 1, "not-crossing": 0, "crossing-irrelevant": 0}
 
@@ -158,29 +159,6 @@ def load_tracks(dataset: str, cache_dir: str | Path = "data/cache", preserve_neg
     return tracks
 
 
-def frame_bg_flow(prev_g: np.ndarray | None, img_bgr: np.ndarray) -> tuple[np.ndarray, float, float, float]:
-    """Estimate upper-frame background (tx, ty, scale_rate) via similarity RANSAC."""
-    g = cv2.resize(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY), (160, 90), interpolation=cv2.INTER_AREA)[:60]
-    tx = ty = sc = 0.0
-    if prev_g is not None:
-        pts = cv2.goodFeaturesToTrack(prev_g, 80, 0.02, 8)
-        if pts is not None:
-            nxt, st, _ = cv2.calcOpticalFlowPyrLK(prev_g, g, pts, None)
-            okp = st.ravel() == 1
-            if int(okp.sum()) >= 6:
-                scale = np.array([160.0, 90.0], dtype=np.float32)
-                p0, p1 = pts[okp, 0] / scale - 0.5, nxt[okp, 0] / scale - 0.5
-                M, _ = cv2.estimateAffinePartial2D(p0, p1, method=cv2.RANSAC, ransacReprojThreshold=0.005)
-                if M is not None:
-                    tx = float(np.clip(M[0, 2], -0.1, 0.1))
-                    ty = float(np.clip(M[1, 2], -0.1, 0.1))
-                    sc = float(np.clip(np.hypot(M[0, 0], M[1, 0]) - 1.0, -0.05, 0.05))
-                else:
-                    d = p1 - p0
-                    tx, ty = float(np.clip(np.median(d[:, 0]), -0.1, 0.1)), float(np.clip(np.median(d[:, 1]), -0.1, 0.1))
-    return g, tx, ty, sc
-
-
 def _video_bg_flow(args: tuple[str, str, list[int]]) -> tuple[str, np.ndarray, np.ndarray]:
     vk, vpath_str, needed = args
     if not needed:
@@ -232,17 +210,10 @@ def load_bg_flow(
     return flow_map
 
 
-def _box_centers_h(boxes: np.ndarray, img_wh: tuple[int, int]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    w, h_img = img_wh
-    cx = 0.5 * (boxes[:, 0] + boxes[:, 2]) / w
-    cy = 0.5 * (boxes[:, 1] + boxes[:, 3]) / h_img
-    return cx, cy, np.maximum((boxes[:, 3] - boxes[:, 1]) / h_img, 1e-3)
-
-
 def _build_neighbor_lookup(tracks: list[Track], img_wh: tuple[int, int] = (IMG_W, IMG_H)) -> dict[tuple[str, int], list]:
     by_vf: dict[tuple[str, int], list] = {}
     for t in tracks:
-        cx, cy, h = _box_centers_h(t.boxes, img_wh)
+        cx, cy, h = box_centers_h(t.boxes, img_wh)
         dcx = np.zeros_like(cx)
         if len(cx) > 1:
             dcx[1:] = np.diff(cx) / (np.maximum(np.diff(t.frames), 1) * h[1:])
@@ -252,31 +223,10 @@ def _build_neighbor_lookup(tracks: list[Track], img_wh: tuple[int, int] = (IMG_W
     return by_vf
 
 
-def neighbor_summary(self_id: object, cxi: float, cyi: float, hi: float, peers: list) -> np.ndarray:
-    """Summarize nearby pedestrians: [group_density, min_dist_norm, group_dx_norm]."""
-    vec = np.array([0.0, 1.0, 0.0], dtype=np.float32)
-    if not peers or len(peers) <= 1:
-        return vec
-    dists, dxs, cnt = [], [], 0
-    for pid, px, py, _, pdx in peers:
-        if pid == self_id:
-            continue
-        d = float(np.hypot(px - cxi, py - cyi)) / hi
-        dists.append(d)
-        if d <= 3.5:
-            cnt += 1
-            dxs.append(pdx)
-    if dists:
-        vec[0], vec[1] = min(cnt, 5) / 5.0, min(min(dists), 5.0) / 5.0
-        if dxs:
-            vec[2] = float(np.tanh(np.mean(dxs) * 4.0))
-    return vec
-
-
 def _track_neighbor_features(t: Track, by_vf: dict[tuple[str, int], list], img_wh: tuple[int, int] = (IMG_W, IMG_H)) -> np.ndarray:
     out = np.zeros((len(t.frames), 3), dtype=np.float32)
     out[:, 1] = 1.0
-    cx, cy, h = _box_centers_h(t.boxes, img_wh)
+    cx, cy, h = box_centers_h(t.boxes, img_wh)
     for i, fr in enumerate(t.frames.tolist()):
         peers = by_vf.get((t.video_key, fr))
         if peers and len(peers) > 1:

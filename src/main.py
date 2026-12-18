@@ -22,11 +22,11 @@ def main() -> None:
 
         demo_mod.main()
     elif cmd == "infer":
-        from pcp import infer
+        import infer
 
         infer.main()
     else:
-        from pcp import train
+        import train
 
         train.main()
 

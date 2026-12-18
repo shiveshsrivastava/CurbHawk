@@ -17,8 +17,8 @@ import torch
 from torch import nn
 from ultralytics import YOLO
 
-from .dataset import frame_bg_flow, neighbor_summary
-from .model import TrajFusionNet, normalize_boxes
+from model import TrajFusionNet
+from utils import frame_bg_flow, neighbor_summary, normalize_boxes, resolve_threshold, risk_color, state_label
 
 
 def _frame_neighbors(
@@ -77,14 +77,14 @@ class OnlinePredictor:
         device: str | None = None,
     ):
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
+        self.ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=True)
         self.cfg = self.ckpt["cfg"]
         if self.cfg.get("use_speed"):
             raise ValueError("Checkpoints trained with --speed (OBD speed) are not supported in live video inference.")
         self.obs_len = int(self.cfg["obs_len"])
         self.use_context, self.use_visual = bool(self.cfg.get("use_context", False)), bool(self.cfg.get("use_visual", False))
         self.cal_temp, self.cal_bias = float(self.ckpt.get("cal_temp", 1.0)), float(self.ckpt.get("cal_bias", 0.0))
-        self.thr = _resolve_threshold(self.ckpt, thr_override=thr_override, use_f05=use_f05)
+        self.thr = resolve_threshold(self.ckpt, thr_override=thr_override, use_f05=use_f05)
         self.conf, self.min_h, self.smooth_k, self.ema = conf, min_h, max(1, smooth_k), ema
 
         self.model = TrajFusionNet(**self.cfg, pretrained_vis=False).to(self.device).eval()
@@ -181,20 +181,6 @@ class OnlinePredictor:
         return out
 
 
-def _resolve_threshold(ckpt: dict, thr_override: float | None = None, use_f05: bool = False) -> float:
-    if thr_override is not None:
-        return float(thr_override)
-    return float(ckpt.get("thr_f05", ckpt["thr"]) if use_f05 else ckpt["thr"])
-
-
-def _state_label(p: float, thr: float) -> str:
-    return "CROSS" if p >= thr else ("WATCH" if p >= 0.65 * thr else "SAFE")
-
-
-def _color(p: float) -> tuple[int, int, int]:
-    return (0, int(255 * min(1.0, 2.0 * (1.0 - p))), int(255 * min(1.0, 2.0 * p)))
-
-
 def _draw_annotations(frame_out: np.ndarray, step_res: FrameStepResult, sx: float, sy: float, min_h: float, thr: float):
     out_h, width = frame_out.shape[:2]
     for tid, b in step_res.boxes.items():
@@ -204,9 +190,9 @@ def _draw_annotations(frame_out: np.ndarray, step_res: FrameStepResult, sx: floa
             if float(b[3] - b[1]) >= min_h:
                 cv2.rectangle(frame_out, (x1, y1), (x2, y2), (160, 160, 160), 1)
             continue
-        col = _color(p)
+        col = risk_color(p)
         cv2.rectangle(frame_out, (x1, y1), (x2, y2), col, 3 if p >= thr else 2)
-        cv2.putText(frame_out, f"id{tid} {_state_label(p, thr)} {p:.2f}", (x1, max(y1 - 6, 18)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2, cv2.LINE_AA)
+        cv2.putText(frame_out, f"id{tid} {state_label(p, thr)} {p:.2f}", (x1, max(y1 - 6, 18)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, col, 2, cv2.LINE_AA)
         pb = step_res.pred_paths[tid]
         pts = [(int(0.5 * (x1 + x2)), int(0.5 * (y1 + y2)))] + [
             (int(0.5 * (pb[idx, 0] + pb[idx, 2]) * width), int(0.5 * (pb[idx, 1] + pb[idx, 3]) * out_h))
@@ -301,6 +287,7 @@ def run_inference(
     }
     out_path.with_suffix(".json").write_text(json.dumps(stats, indent=2))
     print(f"wrote {out_path}: {stats}")
+    return stats
 
 
 class _MobileTrajWrapper(nn.Module):
@@ -327,7 +314,7 @@ def export_trajfusion_onnx(ckpt_path: Path, out_dir: Path = Path("export/mobile"
     import onnx
     import onnxruntime as ort
 
-    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=True)
     cfg = ckpt["cfg"]
     net = TrajFusionNet(**cfg, pretrained_vis=False).eval()
     net.load_state_dict(ckpt["state_dict"])

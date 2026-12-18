@@ -3,10 +3,11 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from pcp.dataset import Track, _build_neighbor_lookup, _track_neighbor_features, build_samples
-from pcp.infer import OnlinePredictor, _frame_neighbors, _resolve_threshold, _state_label, export_trajfusion_onnx
-from pcp.model import TrajFusionNet, boxes_to_motion, crop_ped_context, ego_context_features, normalize_boxes
-from pcp.train import _boxes_to_yolo_lines, _calibrate_logits, _random_hflip, train_model
+from dataset import Track, _build_neighbor_lookup, _track_neighbor_features, build_samples
+from infer import OnlinePredictor, _frame_neighbors, export_trajfusion_onnx
+from model import TrajFusionNet
+from train import _boxes_to_yolo_lines, _calibrate_logits, _random_hflip, train_model
+from utils import boxes_to_motion, crop_ped_context, ego_context_features, normalize_boxes, resolve_threshold, state_label
 
 
 def _make_track(n=120, crossing=1, event_frame=90, gap_at=None, cross_start=None):
@@ -146,9 +147,9 @@ def test_online_predictor_rejects_speed_checkpoint():
 
 def test_resolve_threshold_and_state_label():
     ckpt = {"thr": 0.40, "thr_f05": 0.64}
-    assert _resolve_threshold(ckpt) == 0.40 and _resolve_threshold(ckpt, use_f05=True) == 0.64
-    assert _resolve_threshold(ckpt, thr_override=0.50, use_f05=True) == 0.50 and _resolve_threshold({"thr": 0.32}, use_f05=True) == 0.32
-    assert _state_label(0.10, 0.70) == "SAFE" and _state_label(0.50, 0.70) == "WATCH" and _state_label(0.70, 0.70) == "CROSS"
+    assert resolve_threshold(ckpt) == 0.40 and resolve_threshold(ckpt, use_f05=True) == 0.64
+    assert resolve_threshold(ckpt, thr_override=0.50, use_f05=True) == 0.50 and resolve_threshold({"thr": 0.32}, use_f05=True) == 0.32
+    assert state_label(0.10, 0.70) == "SAFE" and state_label(0.50, 0.70) == "WATCH" and state_label(0.70, 0.70) == "CROSS"
 
 
 def test_frame_neighbors_matches_offline_batch():

@@ -20,8 +20,9 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 from ultralytics import YOLO
 
-from .dataset import IMG_H, IMG_W, SampleBatch, Track, build_samples, ensure_frame_cache, load_bg_flow, load_tracks
-from .model import TrajFusionNet, normalize_boxes, vis_feat_channels
+from dataset import SampleBatch, Track, build_samples, ensure_frame_cache, load_bg_flow, load_tracks
+from model import TrajFusionNet, vis_feat_channels
+from utils import IMG_H, IMG_W, normalize_boxes
 
 
 class WindowDataset(Dataset):
